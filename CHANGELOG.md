@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to Kortex are documented here (auto-appended by the `changelog` hook, SPEC §10).
+Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
+
+## [Unreleased]
+- 2026-07-03 — changed `server/prisma/schema.prisma`
+- 2026-07-03 — ✅ `agent-block-editing.feature` — **Milestone 0 de-risked** (SPEC §7.2, §12). Pure ID-anchored document ops (outline/read/insert/update/delete/move over a BlockNote-shaped doc), the `EditController` (discover-before-edit guardrail scoped per turn, transactional batch apply writing one `PageRevision(author:agent)`, section lock + interrupt), new `Page`/`PageRevision` models + migration, and a gateway↔tools adapter. Proven end-to-end through the ModelGateway with a mocked model + a fixture-based go/no-go smoke (correct-block targeting among near-duplicates, unread-edit rejection, atomic apply). +25 tests (91 total), typecheck clean.
+- 2026-07-03 — ✅ `model-gateway.feature` (SPEC §5.1, §6, §14). Provider-abstracted `ModelGateway` with a streaming tool-calling loop, per-model capability-flag gating, per-turn `UsageRecord` accounting (new Prisma model + migration), decrypted-key safety (never logged/returned), and full mockability for deterministic CI. Added the real `OpenRouterProvider` + a unit-tested SSE decoder (live network call kept manual, out of CI). +12 tests (66 total), typecheck clean.
+- 2026-07-03 — ✅ `secret-encryption.feature` complete (SPEC §11.1). Added `secretRepo` (encrypted store/get, `listSecretsMasked`, `rotateMasterKey`) over the `Secret` model, and masked `GET`/`POST /secrets` API behind the auth guard; `buildServer` now takes the master key. Plaintext never reaches the DB or a client. +10 tests (56 total), typecheck clean.
+- 2026-07-03 — ✅ `authentication.feature` (SPEC §11.3) + backend foundation. Prisma+SQLite (Workspace, Secret; committed `init` migration), Fastify + `@fastify/websocket` server with a global single-user-token guard, token module (generate/SHA-256 hash/timing-safe verify), localhost-by-default config, and `index.ts` entrypoint (validates master key, prints the access token once). 46 tests (unit + Fastify inject/injectWS + Prisma integration), typecheck clean. Added `PROGRESS.md` feature tracker.
+- 2026-07-02 — TDD slice 1 (SPEC §11.1): backend toolchain (`server/`: TypeScript + Vitest, strict) and the encrypted secret store — `secretCrypto.ts` (HKDF-SHA256 → AES-256-GCM encrypt/decrypt/re-encrypt/mask) and `masterKey.ts` (`KORTEX_MASTER_KEY` loading: prod-refuses / dev-ephemeral-warns). 23 tests, written test-first.
+- 2026-07-02 — set up the Claude Code environment: `CLAUDE.md`, `.claude/settings.json` (hooks + permissions), auto-docs/`db push`-guard/format hooks, and `/features` + `/spike` project skills.

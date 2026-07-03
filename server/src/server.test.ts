@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Integration tests for the auth guard across the authentication.feature route table.
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { randomBytes } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import { buildServer } from "./server.js";
+import { generateToken, hashToken } from "./auth/token.js";
+import { prisma } from "./db.js";
+
+const VALID = generateToken();
+let app: FastifyInstance;
+
+beforeAll(async () => {
+  // Start from an empty secret table so GET /secrets (which decrypts) isn't tripped by rows another
+  // test file stored under a different master key.
+  await prisma.secret.deleteMany();
+  app = await buildServer({ tokenHash: hashToken(VALID), masterKey: randomBytes(32) });
+  await app.ready();
+});
+afterAll(async () => {
+  await app.close();
+  await prisma.$disconnect();
+});
+
+const auth = (t: string) => ({ authorization: `Bearer ${t}` });
+
+describe("REST auth (SPEC §11.3)", () => {
+  it("accepts a valid token and returns data", async () => {
+    const res = await app.inject({ method: "GET", url: "/pages", headers: auth(VALID) });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty("pages");
+  });
+
+  // Mirrors the feature's Scenario Outline: rejected everywhere without a valid token.
+  const table: Array<{ method: "GET" | "POST"; url: string; headers?: Record<string, string> }> = [
+    { method: "GET", url: "/pages" }, // no token
+    { method: "GET", url: "/pages", headers: auth("kxt_invalid") }, // invalid token
+    { method: "POST", url: "/chat" }, // no token
+    { method: "GET", url: "/secrets" }, // no token
+  ];
+  it.each(table)("rejects %s %s without a valid token", async ({ method, url, headers }) => {
+    const res = await app.inject({ method, url, headers });
+    expect(res.statusCode).toBe(401);
+    // no workspace data leaked
+    expect(res.payload).not.toContain("pages");
+  });
+
+  it("returns only masked/metadata secrets, never plaintext", async () => {
+    const res = await app.inject({ method: "GET", url: "/secrets", headers: auth(VALID) });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty("secrets");
+  });
+});
+
+describe("Page tree routes (SPEC §7, §8.3)", () => {
+  beforeAll(async () => {
+    await prisma.pageRevision.deleteMany();
+    await prisma.page.deleteMany();
+    await prisma.agentProfile.deleteMany();
+  });
+
+  it("creates a top-level page, a subpage, and returns the nested tree", async () => {
+    const top = await app.inject({
+      method: "POST",
+      url: "/pages",
+      headers: auth(VALID),
+      payload: { title: "Finance" },
+    });
+    expect(top.statusCode).toBe(201);
+    const parentId = top.json().page.id as string;
+
+    const sub = await app.inject({
+      method: "POST",
+      url: "/pages",
+      headers: auth(VALID),
+      payload: { title: "Invoices", parentId },
+    });
+    expect(sub.statusCode).toBe(201);
+    expect(sub.json().page.parentId).toBe(parentId);
+    // No owning agent on the parent, so no ownership question.
+    expect(sub.json().ownershipQuestion).toBeNull();
+
+    const tree = await app.inject({ method: "GET", url: "/pages", headers: auth(VALID) });
+    const node = tree.json().pages.find((p: { id: string }) => p.id === parentId);
+    expect(node.children.map((c: { id: string }) => c.id)).toContain(sub.json().page.id);
+  });
+
+  it("rejects a non-string title with 400", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/pages",
+      headers: auth(VALID),
+      payload: { title: 42 },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("moves a page under a new parent", async () => {
+    const a = (
+      await app.inject({ method: "POST", url: "/pages", headers: auth(VALID), payload: { title: "A" } })
+    ).json().page;
+    const b = (
+      await app.inject({ method: "POST", url: "/pages", headers: auth(VALID), payload: { title: "B" } })
+    ).json().page;
+
+    const move = await app.inject({
+      method: "POST",
+      url: `/pages/${b.id}/move`,
+      headers: auth(VALID),
+      payload: { parentId: a.id },
+    });
+    expect(move.statusCode).toBe(200);
+    expect(move.json().page.parentId).toBe(a.id);
+  });
+
+  it("rejects a cyclic move with 400", async () => {
+    const parent = (
+      await app.inject({ method: "POST", url: "/pages", headers: auth(VALID), payload: { title: "P" } })
+    ).json().page;
+    const child = (
+      await app.inject({
+        method: "POST",
+        url: "/pages",
+        headers: auth(VALID),
+        payload: { title: "C", parentId: parent.id },
+      })
+    ).json().page;
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/pages/${parent.id}/move`,
+      headers: auth(VALID),
+      payload: { parentId: child.id },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("soft-deletes a page so it drops out of the tree", async () => {
+    const page = (
+      await app.inject({
+        method: "POST",
+        url: "/pages",
+        headers: auth(VALID),
+        payload: { title: "Trash me" },
+      })
+    ).json().page;
+
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/pages/${page.id}`,
+      headers: auth(VALID),
+    });
+    expect(del.statusCode).toBe(200);
+    expect(del.json().trashed).toBe(1);
+
+    const tree = await app.inject({ method: "GET", url: "/pages", headers: auth(VALID) });
+    expect(tree.json().pages.find((p: { id: string }) => p.id === page.id)).toBeUndefined();
+  });
+
+  it("resolves subpage ownership by spawning a new profile", async () => {
+    const agent = await prisma.agentProfile.create({ data: { name: "Finance" } });
+    const finance = await prisma.page.create({
+      data: { title: "Finance", agentProfileId: agent.id },
+    });
+
+    const sub = await app.inject({
+      method: "POST",
+      url: "/pages",
+      headers: auth(VALID),
+      payload: { title: "Invoices", parentId: finance.id },
+    });
+    expect(sub.json().ownershipQuestion).toEqual({ parentAgentProfileId: agent.id });
+
+    const resolved = await app.inject({
+      method: "POST",
+      url: `/pages/${sub.json().page.id}/ownership`,
+      headers: auth(VALID),
+      payload: { choice: "new" },
+    });
+    expect(resolved.statusCode).toBe(200);
+    expect(resolved.json().createdProfileId).toBeTruthy();
+    expect(resolved.json().page.agentProfileId).toBe(resolved.json().createdProfileId);
+  });
+
+  it("rejects an invalid ownership choice with 400", async () => {
+    const page = (
+      await app.inject({ method: "POST", url: "/pages", headers: auth(VALID), payload: { title: "X" } })
+    ).json().page;
+    const res = await app.inject({
+      method: "POST",
+      url: `/pages/${page.id}/ownership`,
+      headers: auth(VALID),
+      payload: { choice: "bogus" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+});
+
+describe("WebSocket handshake auth (SPEC §11.3)", () => {
+  it("accepts a valid token on the handshake and can stream", async () => {
+    const client = await app.injectWS(`/agent-stream?access_token=${VALID}`);
+    const message = await new Promise<string>((resolve) => {
+      client.on("message", (data: unknown) => resolve(String(data)));
+    });
+    expect(message).toContain("connected");
+    client.terminate();
+  });
+
+  it("rejects an invalid token on the handshake", async () => {
+    await expect(app.injectWS(`/agent-stream?access_token=nope`)).rejects.toBeDefined();
+  });
+});

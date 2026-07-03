@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Kortex data model — initial slice. Only entities touched by the foundation + auth feature are
+// defined here; the rest (Page, PageRevision, AgentProfile, ChatSession, Message, UsageRecord) land
+// with their own feature slices. Migration discipline: `prisma migrate dev` only, never `db push`.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// Global workspace settings + onboarding state. Single-user per backend (SPEC §6, §11.3), so the
+/// hashed single-user access token lives here.
+model Workspace {
+  id              String   @id @default(cuid())
+  name            String   @default("My Workspace")
+  paletteId       String?
+  onboarded       Boolean  @default(false)
+  defaultModel    String?
+  accessTokenHash String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+/// A secret (e.g. the OpenRouter key) encrypted at rest with AES-256-GCM (SPEC §11.1, §6).
+/// The master key is never stored; see src/crypto/masterKey.ts.
+model Secret {
+  name       String   @id
+  ciphertext String
+  iv         String
+  authTag    String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+/// An agent profile — the owning agent for a page/section (SPEC §7 subpage rule, §11.2). `allowedTools`
+/// is a JSON array of tool names, kept least-privilege and enforced at call time. `agentProfileId` on
+/// Page references this by id as a SOFT reference (no FK): the master agent has no row, and several
+/// slices treat the column as a plain string.
+model AgentProfile {
+  id           String   @id @default(cuid())
+  name         String
+  systemPrompt String?
+  allowedTools String   @default("[]")
+  model        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+/// A page of BlockNote content in the workspace tree (SPEC §6). `content` is the BlockNote document
+/// JSON (array of blocks). `deletedAt` is soft-delete/trash. `agentProfileId` is a soft reference.
+model Page {
+  id             String         @id @default(cuid())
+  parentId       String?
+  title          String         @default("Untitled")
+  icon           String?
+  agentProfileId String?
+  order          Int            @default(0)
+  content        String         @default("[]")
+  deletedAt      DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  revisions      PageRevision[]
+
+  @@index([parentId])
+}
+
+/// A page-history entry (SPEC §6, §7.2). Milestone 0 stores `diff` as a full-snapshot reverse patch
+/// (the pre-edit content); the page-revisions slice optimizes this to minimal reverse diffs + pruning.
+model PageRevision {
+  id             String   @id @default(cuid())
+  pageId         String
+  page           Page     @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  diff           String
+  author         String
+  agentProfileId String?
+  summary        String?
+  createdAt      DateTime @default(now())
+
+  @@index([pageId])
+}
+
+/// Per-turn token/cost accounting that powers the spend dashboard (SPEC §6, §5.1). `agentProfileId`
+/// is a soft reference (no FK yet — AgentProfile lands in its own slice).
+model UsageRecord {
+  id             String   @id @default(cuid())
+  model          String
+  agentProfileId String?
+  tokensIn       Int
+  tokensOut      Int
+  costUsd        Float
+  createdAt      DateTime @default(now())
+
+  @@index([model])
+  @@index([agentProfileId])
+}

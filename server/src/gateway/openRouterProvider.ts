@@ -52,6 +52,7 @@ export class OpenRouterProvider implements ModelProvider {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
+      signal: params.signal,
     });
 
     if (!res.ok || !res.body) {

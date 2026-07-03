@@ -117,6 +117,61 @@ describe("ModelGateway.runTurn", () => {
     });
   });
 
+  it("interrupt: aborting between tool calls halts the loop and reports interrupted", async () => {
+    // Two tool calls in one model turn; aborting inside the first tool must stop the second from running.
+    const twoToolTurn: StreamEvent[] = [
+      { type: "tool_call", toolCall: { id: "a", name: "t", arguments: {} } },
+      { type: "tool_call", toolCall: { id: "b", name: "t", arguments: {} } },
+      { type: "usage", tokensIn: 1, tokensOut: 1, costUsd: 0 },
+      { type: "done", finishReason: "tool_calls" },
+    ];
+    const provider = new MockProvider({ capabilities: FULL, turns: [twoToolTurn, finalTurn] });
+    const gateway = gatewayWith(provider);
+    const controller = new AbortController();
+    const ran: ToolCall[] = [];
+
+    const result = await gateway.runTurn({
+      model: "m",
+      messages: [{ role: "user", content: "go" }],
+      tools: [{ name: "t", description: "", parameters: {} }],
+      toolRunner: async (call) => {
+        ran.push(call);
+        controller.abort(); // user interrupts while the first tool runs
+        return "ok";
+      },
+      signal: controller.signal,
+    });
+
+    expect(ran).toHaveLength(1); // the second tool never started
+    expect(result.interrupted).toBe(true);
+    expect(provider.seenMessages).toHaveLength(1); // no second model turn was opened
+    expect(await prisma.usageRecord.count()).toBe(1); // the completed model turn is still accounted for
+  });
+
+  it("interrupt: an already-aborted signal returns immediately without calling the provider", async () => {
+    const provider = new MockProvider({ capabilities: FULL, turns: [finalTurn] });
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await gatewayWith(provider).runTurn({
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+      signal: controller.signal,
+    });
+
+    expect(result.interrupted).toBe(true);
+    expect(provider.seenMessages).toHaveLength(0);
+  });
+
+  it("a turn that completes naturally reports interrupted=false", async () => {
+    const provider = new MockProvider({ capabilities: FULL, turns: [finalTurn] });
+    const result = await gatewayWith(provider).runTurn({
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(result.interrupted).toBe(false);
+  });
+
   it("uses the decrypted key but never leaks it in the result or logs", async () => {
     const KEY = "sk-or-SUPERSECRET-KEY";
     const provider = new MockProvider({ capabilities: FULL, turns: [finalTurn] });

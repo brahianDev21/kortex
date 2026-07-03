@@ -308,6 +308,60 @@ describe("Master-agent chat routes (SPEC §7, §8.2)", () => {
     await chatApp.close();
   });
 
+  it("WS /agent-stream: an interrupt frame is acknowledged", async () => {
+    const chatApp = await buildChatApp([textTurn("unused")]);
+    const client = await chatApp.injectWS(`/agent-stream?access_token=${VALID}`);
+
+    const ack = await new Promise<Record<string, unknown>>((resolve) => {
+      client.on("message", (data: unknown) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>;
+        if (msg.type === "connected") client.send(JSON.stringify({ type: "interrupt" }));
+        if (msg.type === "interrupted") resolve(msg);
+      });
+    });
+
+    expect(ack.type).toBe("interrupted");
+    client.terminate();
+    await chatApp.close();
+  });
+
+  it("WS /agent-stream: a destructive proposal streams confirmation_requested and confirm resolves it", async () => {
+    const agent = await createAgentProfile({
+      name: "Finance",
+      allowedTools: ["read_block", "apply_edits", "delete_page"],
+    });
+    const page = await createPage({ title: "Finance", agentProfileId: agent.id });
+
+    const chatApp = await buildChatApp([
+      toolTurn({ id: "d1", name: "delete_page", arguments: { pageId: page.id } }),
+      textTurn("Proposed the deletion — please confirm."),
+    ]);
+    const client = await chatApp.injectWS(`/agent-stream?access_token=${VALID}`);
+
+    const resolved = await new Promise<Record<string, unknown>>((resolve) => {
+      let confirmationId: string | undefined;
+      client.on("message", (data: unknown) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>;
+        if (msg.type === "connected") {
+          client.send(JSON.stringify({ type: "user_message", pageId: page.id, text: "delete this page" }));
+        }
+        if (msg.type === "confirmation_requested") {
+          confirmationId = msg.id as string;
+        }
+        // Once the turn has fully streamed back, commit the proposed deletion over the same socket.
+        if (msg.type === "reply" && confirmationId) {
+          client.send(JSON.stringify({ type: "confirm", id: confirmationId, decision: "confirm" }));
+        }
+        if (msg.type === "confirmation_resolved") resolve(msg);
+      });
+    });
+
+    expect(resolved.status).toBe("confirmed");
+    expect((await prisma.page.findUnique({ where: { id: page.id } }))?.deletedAt).toBeInstanceOf(Date);
+    client.terminate();
+    await chatApp.close();
+  });
+
   it("POST /chat proposing delete_page returns a pending confirmation and leaves the page intact", async () => {
     const agent = await createAgentProfile({
       name: "Finance",

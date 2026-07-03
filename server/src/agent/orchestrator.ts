@@ -24,7 +24,8 @@ import { createPending } from "../confirmationRepo.js";
 /** Streamed to the WS transport: gateway events plus a marker when the master hands off to a page agent. */
 export type OrchestratorEvent =
   | StreamEvent
-  | { type: "agent_switch"; label: string; pageId: string };
+  | { type: "agent_switch"; label: string; pageId: string }
+  | { type: "confirmation_requested"; id: string; tool: string; args: Record<string, unknown> };
 
 /** A destructive action the model proposed this turn — surfaced to the user to confirm/decline (§11.2). */
 export interface PendingConfirmation {
@@ -42,6 +43,8 @@ export interface HandleResult {
   routedTo: string | null;
   /** Destructive actions awaiting the user's confirmation (SPEC §11.2). */
   pendingConfirmations: PendingConfirmation[];
+  /** True when the user interrupted this turn before it finished (SPEC §7.2). */
+  interrupted: boolean;
 }
 
 interface TurnOutcome {
@@ -49,6 +52,7 @@ interface TurnOutcome {
   agentProfileId: string;
   label: string;
   routedTo: string | null;
+  interrupted: boolean;
 }
 
 /** Per-message state shared across the master turn and any nested page-agent turns it triggers. */
@@ -59,6 +63,8 @@ interface TurnContext {
   /** Destructive proposals raised this message. */
   pending: PendingConfirmation[];
   onEvent?: (e: OrchestratorEvent) => void;
+  /** Interrupt signal threaded to the gateway loop; abort halts the turn cleanly (SPEC §7.2). */
+  signal?: AbortSignal;
 }
 
 /** Default grant for a page that has no explicit AgentProfile — full read/edit, labelled by page title. */
@@ -84,16 +90,19 @@ export class AgentOrchestrator {
    */
   async handleUserMessage(
     input: { sessionId?: string | null; pageId?: string | null; text: string },
-    onEvent?: (e: OrchestratorEvent) => void
+    onEvent?: (e: OrchestratorEvent) => void,
+    signal?: AbortSignal
   ): Promise<HandleResult> {
     const session = await ensureSession(input.sessionId, input.pageId);
     await addMessage({ sessionId: session.id, role: "user", content: input.text });
 
-    const ctx: TurnContext = { sessionId: session.id, audit: [], pending: [], onEvent };
+    const ctx: TurnContext = { sessionId: session.id, audit: [], pending: [], onEvent, signal };
     const outcome = input.pageId
       ? await this.runPageAgentTurn(input.pageId, input.text, ctx)
       : await this.runMasterTurn(input.text, ctx);
 
+    // Persist the assistant message even when interrupted, so a halted turn's partial reply + audit
+    // are never lost from the session history (SPEC §7.2).
     await addMessage({
       sessionId: session.id,
       role: "assistant",
@@ -108,6 +117,7 @@ export class AgentOrchestrator {
       activeAgent: outcome.label,
       routedTo: outcome.routedTo,
       pendingConfirmations: ctx.pending,
+      interrupted: outcome.interrupted,
     };
   }
 
@@ -131,7 +141,14 @@ export class AgentOrchestrator {
       { role: "user", content: text },
     ];
     const result = await this.gateway.runTurn(
-      { model: config.model, messages, tools: config.tools, toolRunner, agentProfileId: config.agentProfileId },
+      {
+        model: config.model,
+        messages,
+        tools: config.tools,
+        toolRunner,
+        agentProfileId: config.agentProfileId,
+        signal: ctx.signal,
+      },
       ctx.onEvent
     );
     ctx.audit.push(...result.toolCalls);
@@ -141,6 +158,7 @@ export class AgentOrchestrator {
       agentProfileId: config.agentProfileId,
       label: config.label,
       routedTo,
+      interrupted: result.interrupted,
     };
   }
 
@@ -160,6 +178,10 @@ export class AgentOrchestrator {
     const ctrl = new EditController({ agentProfileId: profile.id });
     await ctrl.load(pageId);
     ctrl.beginTurn();
+
+    // Interrupt releases any section lock the controller holds (SPEC §7.2). Apply is atomic, so a halted
+    // turn never leaves partial document state to roll back.
+    ctx.signal?.addEventListener("abort", () => ctrl.interrupt(), { once: true });
 
     const config = await buildPageAgentConfig(page, profile, ctrl.getDoc());
     const messages: ChatMessage[] = [
@@ -184,6 +206,13 @@ export class AgentOrchestrator {
           args: call.arguments,
         });
         ctx.pending.push({ id: pending.id, tool: call.name, args: call.arguments });
+        // Surface the proposal live so the client can prompt for confirm/decline in-chat (SPEC §11.2).
+        ctx.onEvent?.({
+          type: "confirmation_requested",
+          id: pending.id,
+          tool: call.name,
+          args: call.arguments,
+        });
         return (
           `Proposed "${call.name}" (confirmationId=${pending.id}). NOT executed — awaiting the ` +
           "user's confirmation."
@@ -193,7 +222,14 @@ export class AgentOrchestrator {
     };
 
     const result = await this.gateway.runTurn(
-      { model: config.model, messages, tools: config.tools, toolRunner, agentProfileId: config.agentProfileId },
+      {
+        model: config.model,
+        messages,
+        tools: config.tools,
+        toolRunner,
+        agentProfileId: config.agentProfileId,
+        signal: ctx.signal,
+      },
       ctx.onEvent
     );
     ctx.audit.push(...result.toolCalls);
@@ -203,6 +239,7 @@ export class AgentOrchestrator {
       agentProfileId: config.agentProfileId,
       label: config.label,
       routedTo: null,
+      interrupted: result.interrupted,
     };
   }
 }

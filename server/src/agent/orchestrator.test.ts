@@ -45,6 +45,7 @@ const financeDoc = (): Doc => [
 beforeEach(async () => {
   await prisma.message.deleteMany();
   await prisma.chatSession.deleteMany();
+  await prisma.pendingAction.deleteMany();
   await prisma.pageRevision.deleteMany();
   await prisma.page.deleteMany();
   await prisma.agentProfile.deleteMany();
@@ -155,6 +156,54 @@ describe("AgentOrchestrator (master-agent-chat)", () => {
     expect(msgs[0]?.content).toBe("what can you do?");
     expect(msgs[1]?.content).toBe("Sure.");
     expect(msgs[1]?.agentProfileId).toBe("master");
+  });
+
+  it("surfaces a destructive proposal live: emits confirmation_requested and does not execute it", async () => {
+    const finance = await createAgentProfile({
+      name: "Finance",
+      allowedTools: ["read_block", "apply_edits", "delete_page"],
+    });
+    const page = await createPage({ title: "Finance", content: financeDoc(), agentProfileId: finance.id });
+
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [
+        toolTurn({ id: "d1", name: "delete_page", arguments: { pageId: page.id } }),
+        textTurn("I've proposed deleting the page — please confirm."),
+      ],
+    });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    const result = await orch.handleUserMessage({ pageId: page.id, text: "delete this page" }, (e) =>
+      events.push(e as { type: string })
+    );
+
+    // The proposal was streamed live AND returned in the terminal payload — but not executed.
+    const requested = events.find((e) => e.type === "confirmation_requested");
+    expect(requested).toBeDefined();
+    expect(requested?.tool).toBe("delete_page");
+    expect(result.pendingConfirmations).toHaveLength(1);
+    expect(result.pendingConfirmations[0]?.tool).toBe("delete_page");
+    // page still live (not soft-deleted), matching id on the streamed event and the pending row
+    expect(requested?.id).toBe(result.pendingConfirmations[0]?.id);
+    expect(await getPageContent(page.id)).not.toBeNull();
+    expect(await prisma.pendingAction.count({ where: { status: "pending" } })).toBe(1);
+  });
+
+  it("interrupt: a halted turn reports interrupted and still persists the assistant message", async () => {
+    const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("should not run")] });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+    const controller = new AbortController();
+    controller.abort(); // interrupt before the turn can open a model call
+
+    const result = await orch.handleUserMessage({ text: "hi" }, undefined, controller.signal);
+
+    expect(result.interrupted).toBe(true);
+    expect(provider.seenMessages).toHaveLength(0); // no model turn opened
+    // the halted turn's (empty) assistant message is still committed to history
+    const msgs = await listMessages(result.sessionId);
+    expect(msgs.map((m) => m.role)).toEqual(["user", "assistant"]);
   });
 
   it("enforces least privilege: a page agent without apply_edits cannot mutate the page", async () => {

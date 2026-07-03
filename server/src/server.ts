@@ -27,8 +27,7 @@ import { OpenRouterProvider } from "./gateway/openRouterProvider.js";
 import type { ModelProvider } from "./gateway/types.js";
 import { AgentOrchestrator, type OrchestratorEvent } from "./agent/orchestrator.js";
 import { activeAgentLabel } from "./agent/agentConfig.js";
-import { getPending, resolvePending } from "./confirmationRepo.js";
-import { executeDestructive } from "./agent/destructiveTools.js";
+import { resolveConfirmation } from "./agent/confirmationService.js";
 
 export interface BuildOptions {
   /** The stored access-token hash, or null before onboarding generates one. */
@@ -239,19 +238,11 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     if (decision !== "confirm" && decision !== "decline") {
       return reply.code(400).send({ error: "decision must be 'confirm' or 'decline'" });
     }
-    const pending = await getPending(id);
-    if (!pending || pending.status !== "pending") {
-      return reply.code(409).send({ error: "confirmation is missing or already resolved" });
-    }
-    if (decision === "decline") {
-      await resolvePending(id, "declined");
-      return { status: "declined" };
-    }
-    // Execute first, then mark resolved — resolvePending guards against a concurrent double-commit.
-    const result = await executeDestructive(pending.tool, pending.args);
-    const resolved = await resolvePending(id, "confirmed");
-    if (!resolved) return reply.code(409).send({ error: "confirmation was already resolved" });
-    return { status: "confirmed", result };
+    const outcome = await resolveConfirmation(id, decision);
+    if (!outcome.ok) return reply.code(outcome.code).send({ error: outcome.error });
+    return outcome.status === "confirmed"
+      ? { status: "confirmed", result: outcome.result }
+      : { status: "declined" };
   });
 
   // Secrets API — never returns plaintext keys, only masked values (SPEC §11.1/§11.2).
@@ -277,18 +268,52 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     // not miss the greeting.
     setImmediate(() => send({ type: "connected" }));
 
-    // A `user_message` frame drives one streaming turn; gateway/agent events flow back as they happen,
-    // then a final `reply`. This is the only place a turn starts on this socket (reactive-only, §2).
+    // The in-flight turn's controller, so an `interrupt` frame can halt it (SPEC §7.2). Single-user, so
+    // at most one turn runs per socket at a time.
+    let current: AbortController | null = null;
+
+    // Inbound frames: `user_message` starts a streaming turn (the only place a turn starts — reactive
+    // only, §2); `interrupt` halts it; `confirm` commits/discards a proposed destructive action (§11.2).
     socket.on("message", (raw: unknown) => {
-      let frame: { type?: string; text?: unknown; pageId?: unknown; sessionId?: unknown };
+      let frame: {
+        type?: string;
+        text?: unknown;
+        pageId?: unknown;
+        sessionId?: unknown;
+        id?: unknown;
+        decision?: unknown;
+      };
       try {
         frame = JSON.parse(String(raw)) as typeof frame;
       } catch {
         return send({ type: "error", error: "invalid JSON frame" });
       }
+
+      if (frame.type === "interrupt") {
+        current?.abort();
+        return send({ type: "interrupted" });
+      }
+
+      if (frame.type === "confirm") {
+        if (typeof frame.id !== "string" || (frame.decision !== "confirm" && frame.decision !== "decline")) {
+          return send({ type: "error", error: "expected { type: 'confirm', id, decision }" });
+        }
+        const id = frame.id;
+        resolveConfirmation(id, frame.decision)
+          .then((outcome) =>
+            outcome.ok
+              ? send({ type: "confirmation_resolved", id, ...outcome })
+              : send({ type: "error", error: outcome.error })
+          )
+          .catch((err) => send({ type: "error", error: (err as Error).message }));
+        return;
+      }
+
       if (frame.type !== "user_message" || typeof frame.text !== "string" || !frame.text.trim()) {
         return send({ type: "error", error: "expected { type: 'user_message', text }" });
       }
+      const controller = new AbortController();
+      current = controller;
       const onEvent = (e: OrchestratorEvent): void => send(e);
       orchestrator
         .handleUserMessage(
@@ -297,10 +322,14 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
             pageId: typeof frame.pageId === "string" ? frame.pageId : null,
             text: frame.text,
           },
-          onEvent
+          onEvent,
+          controller.signal
         )
         .then((result) => send({ type: "reply", ...result }))
-        .catch((err) => send({ type: "error", error: (err as Error).message }));
+        .catch((err) => send({ type: "error", error: (err as Error).message }))
+        .finally(() => {
+          if (current === controller) current = null;
+        });
     });
   });
 

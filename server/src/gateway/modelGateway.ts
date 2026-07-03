@@ -32,6 +32,8 @@ export interface RunTurnParams {
   tools?: ToolDef[];
   toolRunner?: (call: ToolCall) => Promise<string>;
   agentProfileId?: string | null;
+  /** When aborted, the tool loop halts cleanly at the next boundary (SPEC §7.2). */
+  signal?: AbortSignal;
 }
 
 /** Safety valve so a misbehaving model can't loop forever calling tools. */
@@ -64,14 +66,22 @@ export class ModelGateway {
     const allToolCalls: ToolCall[] = [];
     const total: TurnUsage = { tokensIn: 0, tokensOut: 0, costUsd: 0 };
     let finalText = "";
+    const aborted = (): boolean => params.signal?.aborted ?? false;
 
     for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
+      // Interrupt (SPEC §7.2): halt before opening another model turn. Apply is atomic, so there is
+      // never partial document state to unwind.
+      if (aborted()) {
+        return { finalText, toolCalls: allToolCalls, usage: total, toolsSkipped, interrupted: true, warnings };
+      }
+
       const apiKey = await getApiKey();
       const stream = provider.streamChat({
         model: params.model,
         messages,
         tools: effectiveTools,
         apiKey,
+        signal: params.signal,
       });
 
       let turnText = "";
@@ -95,6 +105,7 @@ export class ModelGateway {
           case "done":
             break;
         }
+        if (aborted()) break; // stop consuming the stream the moment we're interrupted
       }
 
       // Account for spend on every model turn (SPEC §6).
@@ -103,11 +114,22 @@ export class ModelGateway {
       total.tokensOut += turnUsage.tokensOut;
       total.costUsd += turnUsage.costUsd;
 
+      // If the user interrupted while this model turn streamed, stop here — do not run its tools.
+      if (aborted()) {
+        finalText = turnText;
+        return { finalText, toolCalls: allToolCalls, usage: total, toolsSkipped, interrupted: true, warnings };
+      }
+
       // Drive the tool loop only when tools are enabled, requested by the model, and runnable.
       if (turnToolCalls.length > 0 && !toolsSkipped && params.toolRunner) {
         allToolCalls.push(...turnToolCalls);
         messages.push({ role: "assistant", content: turnText, toolCalls: turnToolCalls });
         for (const call of turnToolCalls) {
+          // Don't start another tool once interrupted (SPEC §7.2).
+          if (aborted()) {
+            finalText = turnText;
+            return { finalText, toolCalls: allToolCalls, usage: total, toolsSkipped, interrupted: true, warnings };
+          }
           const result = await params.toolRunner(call);
           messages.push({ role: "tool", content: result, toolCallId: call.id });
         }
@@ -116,10 +138,10 @@ export class ModelGateway {
 
       // Final answer: no tool calls (or tools unavailable) — end the loop.
       finalText = turnText;
-      return { finalText, toolCalls: allToolCalls, usage: total, toolsSkipped, warnings };
+      return { finalText, toolCalls: allToolCalls, usage: total, toolsSkipped, interrupted: false, warnings };
     }
 
     warnings.push(`Tool loop exceeded ${MAX_TOOL_ITERATIONS} iterations; stopping.`);
-    return { finalText, toolCalls: allToolCalls, usage: total, toolsSkipped, warnings };
+    return { finalText, toolCalls: allToolCalls, usage: total, toolsSkipped, interrupted: false, warnings };
   }
 }

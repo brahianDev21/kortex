@@ -33,6 +33,7 @@ export class MockProvider implements ModelProvider {
     const events = this.opts.turns[this.turnIndex] ?? [{ type: "done", finishReason: "stop" }];
     this.turnIndex += 1;
     for (const event of events) {
+      if (params.signal?.aborted) return; // honor interrupt so tests can drive it deterministically
       yield event;
     }
   }

@@ -46,6 +46,8 @@ export interface StreamChatParams {
   messages: ChatMessage[];
   tools?: ToolDef[];
   apiKey: string;
+  /** Aborts the in-flight request when the user interrupts the turn (SPEC §7.2). */
+  signal?: AbortSignal;
 }
 
 /** The provider abstraction — the seam that is mocked in tests. */
@@ -66,5 +68,7 @@ export interface TurnResult {
   usage: TurnUsage;
   /** True when tools were requested but the model can't use them (capability gate). */
   toolsSkipped: boolean;
+  /** True when the turn was halted by an interrupt before it completed naturally (SPEC §7.2). */
+  interrupted: boolean;
   warnings: string[];
 }

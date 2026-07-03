@@ -1,0 +1,79 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Default tokens = the Graphite palette, so the very first paint (before the theme provider fetches the
+ * workspace's real palette) is already coherent rather than a flash of unstyled colour. The provider
+ * overwrites these on :root at runtime.
+ */
+:root {
+  --color-bg: #14161a;
+  --color-surface: #1b1e24;
+  --color-surface-2: #232730;
+  --color-text: #e7e9ee;
+  --color-muted: #a3a9b5;
+  --color-faint: #6b7280;
+  --color-accent: #8aa0ff;
+  --color-accent-contrast: #0d0f13;
+  --color-border: #2b2f38;
+  --color-ring: #8aa0ff;
+
+  --font-display: "Space Grotesk Variable", system-ui, sans-serif;
+  --font-sans: "Hanken Grotesk Variable", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background-color: var(--color-bg);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* One visible, consistent focus ring everywhere — a quality floor, not decoration. */
+  :focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-accent) 30%, transparent);
+  }
+}
+
+@layer components {
+  /* Panels that should ease between palettes during the onboarding live-repaint. */
+  .themed {
+    transition:
+      background-color 0.45s ease,
+      border-color 0.45s ease,
+      color 0.35s ease;
+  }
+}
+
+/* Respect the OS reduced-motion setting: no repaint easing, no entrance animation. */
+@media (prefers-reduced-motion: reduce) {
+  .themed {
+    transition: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

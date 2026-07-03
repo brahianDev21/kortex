@@ -119,7 +119,21 @@ model Message {
   role           String
   content        String
   agentProfileId String?
+  /// Audit trail (SPEC §11.2): JSON array of the tool calls the agent executed in this turn.
+  toolCalls      String?
   createdAt      DateTime    @default(now())
 
   @@index([sessionId])
+}
+
+/// A destructive tool call the model proposed but that must be committed by the user (SPEC §11.2). The
+/// model can never execute these autonomously; `status` moves pending → confirmed | declined exactly once.
+model PendingAction {
+  id         String    @id @default(cuid())
+  sessionId  String?
+  tool       String
+  args       String
+  status     String    @default("pending")
+  createdAt  DateTime  @default(now())
+  resolvedAt DateTime?
 }

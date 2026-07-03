@@ -18,11 +18,20 @@ import {
 import { getPage } from "../pageRepo.js";
 import { getAgentProfile, type AgentProfileView } from "../agentProfileRepo.js";
 import { ensureSession, addMessage } from "../chatRepo.js";
+import { isDestructive } from "./destructiveTools.js";
+import { createPending } from "../confirmationRepo.js";
 
 /** Streamed to the WS transport: gateway events plus a marker when the master hands off to a page agent. */
 export type OrchestratorEvent =
   | StreamEvent
   | { type: "agent_switch"; label: string; pageId: string };
+
+/** A destructive action the model proposed this turn — surfaced to the user to confirm/decline (§11.2). */
+export interface PendingConfirmation {
+  id: string;
+  tool: string;
+  args: Record<string, unknown>;
+}
 
 export interface HandleResult {
   sessionId: string;
@@ -31,6 +40,8 @@ export interface HandleResult {
   activeAgent: string;
   /** The pageId a master turn routed to, if any. */
   routedTo: string | null;
+  /** Destructive actions awaiting the user's confirmation (SPEC §11.2). */
+  pendingConfirmations: PendingConfirmation[];
 }
 
 interface TurnOutcome {
@@ -38,6 +49,16 @@ interface TurnOutcome {
   agentProfileId: string;
   label: string;
   routedTo: string | null;
+}
+
+/** Per-message state shared across the master turn and any nested page-agent turns it triggers. */
+interface TurnContext {
+  sessionId: string;
+  /** Audit trail: every tool call the agent(s) made this message (SPEC §11.2). */
+  audit: ToolCall[];
+  /** Destructive proposals raised this message. */
+  pending: PendingConfirmation[];
+  onEvent?: (e: OrchestratorEvent) => void;
 }
 
 /** Default grant for a page that has no explicit AgentProfile — full read/edit, labelled by page title. */
@@ -68,15 +89,17 @@ export class AgentOrchestrator {
     const session = await ensureSession(input.sessionId, input.pageId);
     await addMessage({ sessionId: session.id, role: "user", content: input.text });
 
+    const ctx: TurnContext = { sessionId: session.id, audit: [], pending: [], onEvent };
     const outcome = input.pageId
-      ? await this.runPageAgentTurn(input.pageId, input.text, onEvent)
-      : await this.runMasterTurn(input.text, onEvent);
+      ? await this.runPageAgentTurn(input.pageId, input.text, ctx)
+      : await this.runMasterTurn(input.text, ctx);
 
     await addMessage({
       sessionId: session.id,
       role: "assistant",
       content: outcome.reply,
       agentProfileId: outcome.agentProfileId,
+      toolCalls: ctx.audit.length ? JSON.stringify(ctx.audit) : null,
     });
 
     return {
@@ -84,14 +107,12 @@ export class AgentOrchestrator {
       reply: outcome.reply,
       activeAgent: outcome.label,
       routedTo: outcome.routedTo,
+      pendingConfirmations: ctx.pending,
     };
   }
 
   /** Master turn: answer directly, or invoke a page agent through the route_to_page handoff tool. */
-  private async runMasterTurn(
-    text: string,
-    onEvent?: (e: OrchestratorEvent) => void
-  ): Promise<TurnOutcome> {
+  private async runMasterTurn(text: string, ctx: TurnContext): Promise<TurnOutcome> {
     const config = await buildMasterConfig();
     let routedTo: string | null = null;
 
@@ -100,8 +121,8 @@ export class AgentOrchestrator {
       const pageId = String(call.arguments.pageId);
       const instruction = String(call.arguments.instruction ?? text);
       routedTo = pageId;
-      onEvent?.({ type: "agent_switch", label: await activeAgentLabel(pageId), pageId });
-      const sub = await this.runPageAgentTurn(pageId, instruction, onEvent);
+      ctx.onEvent?.({ type: "agent_switch", label: await activeAgentLabel(pageId), pageId });
+      const sub = await this.runPageAgentTurn(pageId, instruction, ctx);
       return sub.reply || "done";
     };
 
@@ -111,8 +132,9 @@ export class AgentOrchestrator {
     ];
     const result = await this.gateway.runTurn(
       { model: config.model, messages, tools: config.tools, toolRunner, agentProfileId: config.agentProfileId },
-      onEvent
+      ctx.onEvent
     );
+    ctx.audit.push(...result.toolCalls);
 
     return {
       reply: result.finalText,
@@ -126,7 +148,7 @@ export class AgentOrchestrator {
   private async runPageAgentTurn(
     pageId: string,
     text: string,
-    onEvent?: (e: OrchestratorEvent) => void
+    ctx: TurnContext
   ): Promise<TurnOutcome> {
     const page = await getPage(pageId);
     if (!page) throw new Error(`runPageAgentTurn: page "${pageId}" not found`);
@@ -145,19 +167,36 @@ export class AgentOrchestrator {
       { role: "user", content: text },
     ];
 
-    // Least privilege enforced AT CALL TIME (SPEC §11.2): a tool the profile did not grant is rejected
-    // even if the model requests it — not merely left out of the advertised toolset.
     const allowed = new Set(config.tools.map((t) => t.name));
     const runTool = makeToolRunner(ctrl, pageId);
-    const toolRunner = async (call: ToolCall): Promise<string> =>
-      allowed.has(call.name)
-        ? runTool(call)
-        : `Error: tool "${call.name}" is not permitted for this agent.`;
+    const toolRunner = async (call: ToolCall): Promise<string> => {
+      // 1. Least privilege AT CALL TIME (SPEC §11.2): reject an ungranted tool even if the model asks —
+      //    not merely left out of the advertised toolset.
+      if (!allowed.has(call.name)) {
+        return `Error: tool "${call.name}" is not in this agent's allowedTools.`;
+      }
+      // 2. Confirmation gate (SPEC §11.2): a destructive tool is PROPOSED, never executed inline. The
+      //    user commits it via POST /confirmations/:id.
+      if (isDestructive(call.name)) {
+        const pending = await createPending({
+          sessionId: ctx.sessionId,
+          tool: call.name,
+          args: call.arguments,
+        });
+        ctx.pending.push({ id: pending.id, tool: call.name, args: call.arguments });
+        return (
+          `Proposed "${call.name}" (confirmationId=${pending.id}). NOT executed — awaiting the ` +
+          "user's confirmation."
+        );
+      }
+      return runTool(call);
+    };
 
     const result = await this.gateway.runTurn(
       { model: config.model, messages, tools: config.tools, toolRunner, agentProfileId: config.agentProfileId },
-      onEvent
+      ctx.onEvent
     );
+    ctx.audit.push(...result.toolCalls);
 
     return {
       reply: result.finalText,

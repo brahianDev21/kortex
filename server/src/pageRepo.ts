@@ -88,8 +88,8 @@ export async function movePage(
 }
 
 /**
- * Soft-delete a page and its whole subtree into the trash (SPEC §6). Restore/prune land with the
- * page-revisions slice. Already-trashed descendants keep their original `deletedAt`.
+ * Soft-delete a page and its whole subtree into the trash (SPEC §6). Already-trashed descendants keep
+ * their original `deletedAt`.
  */
 export async function softDeletePage(id: string): Promise<number> {
   const ids = await subtreeIds(id);
@@ -97,6 +97,27 @@ export async function softDeletePage(id: string): Promise<number> {
   const result = await prisma.page.updateMany({
     where: { id: { in: ids }, deletedAt: null },
     data: { deletedAt: now },
+  });
+  return result.count;
+}
+
+/** Trashed pages (soft-deleted), most-recently-deleted first (SPEC §8.3). */
+export async function listTrash(): Promise<Page[]> {
+  return prisma.page.findMany({
+    where: { deletedAt: { not: null } },
+    orderBy: { deletedAt: "desc" },
+  });
+}
+
+/**
+ * Restore a page (and any still-trashed descendants) from the trash — clears `deletedAt` so it reappears
+ * in the tree with its content intact (SPEC §8.3, §13).
+ */
+export async function restorePage(id: string): Promise<number> {
+  const ids = await trashedSubtreeIds(id);
+  const result = await prisma.page.updateMany({
+    where: { id: { in: ids }, deletedAt: { not: null } },
+    data: { deletedAt: null },
   });
   return result.count;
 }
@@ -124,6 +145,21 @@ async function subtreeIds(rootId: string): Promise<string[]> {
   while (frontier.length > 0) {
     const children = await prisma.page.findMany({
       where: { parentId: { in: frontier }, deletedAt: null },
+      select: { id: true },
+    });
+    frontier = children.map((c) => c.id);
+    ids.push(...frontier);
+  }
+  return ids;
+}
+
+/** The id of `rootId` plus every currently-trashed descendant — the mirror of `subtreeIds` for restore. */
+async function trashedSubtreeIds(rootId: string): Promise<string[]> {
+  const ids = [rootId];
+  let frontier = [rootId];
+  while (frontier.length > 0) {
+    const children = await prisma.page.findMany({
+      where: { parentId: { in: frontier }, deletedAt: { not: null } },
       select: { id: true },
     });
     frontier = children.map((c) => c.id);

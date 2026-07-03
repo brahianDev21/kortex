@@ -16,7 +16,8 @@
   "dependencies": {
     "@fastify/websocket": "^11.0.1",
     "@prisma/client": "^6.1.0",
-    "fastify": "^5.2.0"
+    "fastify": "^5.2.0",
+    "rfc6902": "^5.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

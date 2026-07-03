@@ -20,6 +20,7 @@ import {
   moveBlock,
 } from "../doc/document.js";
 import type { Block, BlockOp, Doc, OutlineEntry } from "../doc/types.js";
+import { commitEdit } from "../revisionRepo.js";
 
 export class BatchRejected extends Error {
   constructor(message: string) {
@@ -122,8 +123,9 @@ export class EditController {
   }
 
   /**
-   * Validate the whole batch, then persist the new content and exactly one PageRevision in a single
-   * transaction. On any invalid op the batch is rejected and nothing is written (SPEC §7.2).
+   * Validate the whole batch, then persist the new content and exactly one reverse-diff PageRevision in a
+   * single transaction (via `commitEdit`). On any invalid op the batch is rejected and nothing is written
+   * (SPEC §7.2).
    */
   async applyBatch(
     pageId: string,
@@ -131,25 +133,20 @@ export class EditController {
     meta?: { summary?: string }
   ): Promise<{ revisionId: string }> {
     this.validateBatch(ops);
-    const prevContent = JSON.stringify(this.doc);
+    const prevDoc = this.doc;
     const nextDoc = this.applyOps(this.doc, ops);
-    const nextContent = JSON.stringify(nextDoc);
 
-    const [, revision] = await prisma.$transaction([
-      prisma.page.update({ where: { id: pageId }, data: { content: nextContent } }),
-      prisma.pageRevision.create({
-        data: {
-          pageId,
-          diff: prevContent, // Milestone 0: full-snapshot reverse patch (prior content)
-          author: "agent",
-          agentProfileId: this.opts.agentProfileId ?? null,
-          summary: meta?.summary ?? null,
-        },
-      }),
-    ]);
+    const result = await commitEdit({
+      pageId,
+      prev: prevDoc,
+      next: nextDoc,
+      author: "agent",
+      agentProfileId: this.opts.agentProfileId ?? null,
+      summary: meta?.summary ?? null,
+    });
 
     this.doc = nextDoc;
-    return { revisionId: revision.id };
+    return result;
   }
 
   // --- Section lock -------------------------------------------------------

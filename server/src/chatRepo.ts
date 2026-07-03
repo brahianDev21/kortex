@@ -30,6 +30,8 @@ export async function addMessage(input: {
   role: "user" | "assistant";
   content: string;
   agentProfileId?: string | null;
+  /** JSON-encoded audit trail of tool calls executed in this turn (SPEC §11.2). */
+  toolCalls?: string | null;
 }): Promise<Message> {
   return prisma.message.create({
     data: {
@@ -37,6 +39,7 @@ export async function addMessage(input: {
       role: input.role,
       content: input.content,
       agentProfileId: input.agentProfileId ?? null,
+      toolCalls: input.toolCalls ?? null,
     },
   });
 }

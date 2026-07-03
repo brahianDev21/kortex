@@ -10,17 +10,25 @@ import { listSecretsMasked, storeSecret } from "./secretRepo.js";
 import { maskSecret } from "./crypto/secretCrypto.js";
 import {
   createPage,
+  getPage,
+  getPageContent,
   listTree,
   updatePage,
   movePage,
   softDeletePage,
+  listTrash,
+  restorePage,
 } from "./pageRepo.js";
 import { createSubpage, resolveOwnership, type OwnershipChoice } from "./pageOwnership.js";
+import { commitEdit, listRevisions, reconstructVersion, undo } from "./revisionRepo.js";
+import type { Doc } from "./doc/types.js";
 import { buildGateway } from "./gateway/factory.js";
 import { OpenRouterProvider } from "./gateway/openRouterProvider.js";
 import type { ModelProvider } from "./gateway/types.js";
 import { AgentOrchestrator, type OrchestratorEvent } from "./agent/orchestrator.js";
 import { activeAgentLabel } from "./agent/agentConfig.js";
+import { getPending, resolvePending } from "./confirmationRepo.js";
+import { executeDestructive } from "./agent/destructiveTools.js";
 
 export interface BuildOptions {
   /** The stored access-token hash, or null before onboarding generates one. */
@@ -131,6 +139,55 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     return { trashed: count };
   });
 
+  // --- Page history + trash (SPEC §6, §7.2, §8.3) ---
+
+  // A direct user edit: saves new content and records a reverse-diff revision authored "user".
+  app.put("/pages/:id/content", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const { content } = (req.body ?? {}) as { content?: unknown };
+    if (!Array.isArray(content)) {
+      return reply.code(400).send({ error: "content must be a block array" });
+    }
+    const prev = await getPageContent(id);
+    if (prev === null) return reply.code(404).send({ error: "page not found" });
+    return commitEdit({ pageId: id, prev, next: content as Doc, author: "user" });
+  });
+
+  app.get("/pages/:id/revisions", async (req) => {
+    const { id } = req.params as { id: string };
+    return { revisions: await listRevisions(id) };
+  });
+
+  // Reconstruct the version `stepsBack` edits before the live head (0 = live).
+  app.get("/pages/:id/versions/:stepsBack", async (req, reply) => {
+    const { id, stepsBack } = req.params as { id: string; stepsBack: string };
+    const n = Number.parseInt(stepsBack, 10);
+    if (!Number.isInteger(n) || n < 0) {
+      return reply.code(400).send({ error: "stepsBack must be a non-negative integer" });
+    }
+    try {
+      return { content: await reconstructVersion(id, n) };
+    } catch (err) {
+      return reply.code(404).send({ error: (err as Error).message });
+    }
+  });
+
+  // Undo the most recent edit, restoring the previous content (SPEC §13).
+  app.post("/pages/:id/undo", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!(await getPage(id))) return reply.code(404).send({ error: "page not found" });
+    const content = await undo(id);
+    if (content === null) return reply.code(409).send({ error: "nothing to undo" });
+    return { content };
+  });
+
+  app.get("/trash", async () => ({ pages: await listTrash() }));
+
+  app.post("/pages/:id/restore", async (req) => {
+    const { id } = req.params as { id: string };
+    return { restored: await restorePage(id) };
+  });
+
   // Resolve a subpage's ownership question: parent keeps it, or a new profile is spawned (SPEC §7).
   app.post("/pages/:id/ownership", async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -172,6 +229,29 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
   app.get("/agent-label", async (req) => {
     const { pageId } = req.query as { pageId?: string };
     return { label: await activeAgentLabel(pageId ?? null) };
+  });
+
+  // Commit or discard a destructive action the model proposed (SPEC §11.2). The model can never run
+  // these itself — only this user-driven endpoint executes them, and only once.
+  app.post("/confirmations/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const { decision } = (req.body ?? {}) as { decision?: unknown };
+    if (decision !== "confirm" && decision !== "decline") {
+      return reply.code(400).send({ error: "decision must be 'confirm' or 'decline'" });
+    }
+    const pending = await getPending(id);
+    if (!pending || pending.status !== "pending") {
+      return reply.code(409).send({ error: "confirmation is missing or already resolved" });
+    }
+    if (decision === "decline") {
+      await resolvePending(id, "declined");
+      return { status: "declined" };
+    }
+    // Execute first, then mark resolved — resolvePending guards against a concurrent double-commit.
+    const result = await executeDestructive(pending.tool, pending.args);
+    const resolved = await resolvePending(id, "confirmed");
+    if (!resolved) return reply.code(409).send({ error: "confirmation was already resolved" });
+    return { status: "confirmed", result };
   });
 
   // Secrets API — never returns plaintext keys, only masked values (SPEC §11.1/§11.2).

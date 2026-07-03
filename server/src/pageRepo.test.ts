@@ -10,6 +10,8 @@ import {
   updatePage,
   movePage,
   softDeletePage,
+  listTrash,
+  restorePage,
   type PageNode,
 } from "./pageRepo.js";
 import type { Doc } from "./doc/types.js";
@@ -113,5 +115,30 @@ describe("pageRepo tree (SPEC §7, §8.3)", () => {
     expect(findNode(tree, child.id)).toBeUndefined();
     // Still present in the DB (soft delete), with deletedAt set.
     expect((await getPage(child.id))?.deletedAt).toBeInstanceOf(Date);
+  });
+
+  it("lists trashed pages and hides them from the tree", async () => {
+    const live = await createPage({ title: "Live" });
+    const gone = await createPage({ title: "Gone" });
+    await softDeletePage(gone.id);
+
+    const trash = await listTrash();
+    expect(trash.map((p) => p.id)).toEqual([gone.id]);
+    expect(findNode(await listTree(), live.id)).toBeTruthy();
+  });
+
+  it("restores a page and its subtree from trash with content intact", async () => {
+    const parent = await createPage({ title: "Parent", content: [{ id: "b1", type: "p", text: "hi" }] });
+    const child = await createPage({ title: "Child", parentId: parent.id });
+    await softDeletePage(parent.id);
+
+    const restored = await restorePage(parent.id);
+    expect(restored).toBe(2);
+
+    const tree = await listTree();
+    expect(findNode(tree, parent.id)).toBeTruthy();
+    expect(findNode(tree, child.id)).toBeTruthy();
+    expect(await getPageContent(parent.id)).toEqual([{ id: "b1", type: "p", text: "hi" }]);
+    expect(await listTrash()).toHaveLength(0);
   });
 });

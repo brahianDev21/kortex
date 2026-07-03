@@ -220,7 +220,14 @@ describe("Master-agent chat routes (SPEC §7, §8.2)", () => {
     return chatApp;
   }
 
+  const toolTurn = (call: { id: string; name: string; arguments: Record<string, unknown> }): StreamEvent[] => [
+    { type: "tool_call", toolCall: call },
+    { type: "usage", tokensIn: 4, tokensOut: 2, costUsd: 0.0002 },
+    { type: "done", finishReason: "tool_calls" },
+  ];
+
   beforeEach(async () => {
+    await prisma.pendingAction.deleteMany();
     await prisma.message.deleteMany();
     await prisma.chatSession.deleteMany();
     await prisma.pageRevision.deleteMany();
@@ -299,6 +306,161 @@ describe("Master-agent chat routes (SPEC §7, §8.2)", () => {
     expect(reply.activeAgent).toBe("master agent");
     client.terminate();
     await chatApp.close();
+  });
+
+  it("POST /chat proposing delete_page returns a pending confirmation and leaves the page intact", async () => {
+    const agent = await createAgentProfile({
+      name: "Finance",
+      allowedTools: ["read_block", "apply_edits", "delete_page"],
+    });
+    const page = await createPage({ title: "Finance", agentProfileId: agent.id });
+
+    const app2 = await buildChatApp([
+      toolTurn({ id: "d1", name: "delete_page", arguments: { pageId: page.id } }),
+      textTurn("Proposed the deletion."),
+    ]);
+    const res = await app2.inject({
+      method: "POST",
+      url: "/chat",
+      headers: auth(VALID),
+      payload: { pageId: page.id, text: "delete this page" },
+    });
+    expect(res.statusCode).toBe(200);
+    const pending = res.json().pendingConfirmations;
+    expect(pending).toHaveLength(1);
+    expect(pending[0].tool).toBe("delete_page");
+    // not executed yet
+    expect((await prisma.page.findUnique({ where: { id: page.id } }))?.deletedAt).toBeNull();
+
+    // confirm → soft-deleted; declining a fresh proposal leaves it intact (tested via re-resolve 409)
+    const confirm = await app2.inject({
+      method: "POST",
+      url: `/confirmations/${pending[0].id}`,
+      headers: auth(VALID),
+      payload: { decision: "confirm" },
+    });
+    expect(confirm.statusCode).toBe(200);
+    expect(confirm.json().status).toBe("confirmed");
+    expect((await prisma.page.findUnique({ where: { id: page.id } }))?.deletedAt).toBeInstanceOf(Date);
+
+    // re-resolving the same confirmation is a 409 (no double execution)
+    const again = await app2.inject({
+      method: "POST",
+      url: `/confirmations/${pending[0].id}`,
+      headers: auth(VALID),
+      payload: { decision: "confirm" },
+    });
+    expect(again.statusCode).toBe(409);
+    await app2.close();
+  });
+
+  it("POST /confirmations decline does not execute the action", async () => {
+    const agent = await createAgentProfile({
+      name: "Finance",
+      allowedTools: ["delete_page"],
+    });
+    const page = await createPage({ title: "Finance", agentProfileId: agent.id });
+    const app2 = await buildChatApp([
+      toolTurn({ id: "d1", name: "delete_page", arguments: { pageId: page.id } }),
+      textTurn("Proposed."),
+    ]);
+    const res = await app2.inject({
+      method: "POST",
+      url: "/chat",
+      headers: auth(VALID),
+      payload: { pageId: page.id, text: "delete this" },
+    });
+    const id = res.json().pendingConfirmations[0].id;
+
+    const decline = await app2.inject({
+      method: "POST",
+      url: `/confirmations/${id}`,
+      headers: auth(VALID),
+      payload: { decision: "decline" },
+    });
+    expect(decline.json().status).toBe("declined");
+    expect((await prisma.page.findUnique({ where: { id: page.id } }))?.deletedAt).toBeNull();
+    await app2.close();
+  });
+});
+
+describe("Revision + trash routes (SPEC §6, §8.3)", () => {
+  const v0 = [{ id: "b1", type: "paragraph", text: "v0" }];
+  const v1 = [{ id: "b1", type: "paragraph", text: "v1" }];
+
+  beforeEach(async () => {
+    await prisma.pageRevision.deleteMany();
+    await prisma.page.deleteMany();
+  });
+
+  it("PUT /pages/:id/content saves a user edit and records a 'user' revision", async () => {
+    const page = await createPage({ title: "Budget", content: v0 });
+    const res = await app.inject({
+      method: "PUT",
+      url: `/pages/${page.id}/content`,
+      headers: auth(VALID),
+      payload: { content: v1 },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().revisionId).toBeTruthy();
+
+    const revs = await app.inject({
+      method: "GET",
+      url: `/pages/${page.id}/revisions`,
+      headers: auth(VALID),
+    });
+    expect(revs.json().revisions[0].author).toBe("user");
+  });
+
+  it("GET /pages/:id/versions/:n reconstructs a prior version", async () => {
+    const page = await createPage({ title: "Budget", content: v0 });
+    await app.inject({
+      method: "PUT",
+      url: `/pages/${page.id}/content`,
+      headers: auth(VALID),
+      payload: { content: v1 },
+    });
+    const prior = await app.inject({
+      method: "GET",
+      url: `/pages/${page.id}/versions/1`,
+      headers: auth(VALID),
+    });
+    expect(prior.json().content).toEqual(v0);
+  });
+
+  it("POST /pages/:id/undo reverts the last edit", async () => {
+    const page = await createPage({ title: "Budget", content: v0 });
+    await app.inject({
+      method: "PUT",
+      url: `/pages/${page.id}/content`,
+      headers: auth(VALID),
+      payload: { content: v1 },
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: `/pages/${page.id}/undo`,
+      headers: auth(VALID),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().content).toEqual(v0);
+  });
+
+  it("DELETE → GET /trash → POST restore round-trips a page with content intact", async () => {
+    const page = await createPage({ title: "Budget", content: v0 });
+    await app.inject({ method: "DELETE", url: `/pages/${page.id}`, headers: auth(VALID) });
+
+    const trash = await app.inject({ method: "GET", url: "/trash", headers: auth(VALID) });
+    expect(trash.json().pages.map((p: { id: string }) => p.id)).toContain(page.id);
+
+    const restore = await app.inject({
+      method: "POST",
+      url: `/pages/${page.id}/restore`,
+      headers: auth(VALID),
+    });
+    expect(restore.json().restored).toBe(1);
+
+    const tree = await app.inject({ method: "GET", url: "/pages", headers: auth(VALID) });
+    expect(tree.json().pages.map((p: { id: string }) => p.id)).toContain(page.id);
   });
 });
 

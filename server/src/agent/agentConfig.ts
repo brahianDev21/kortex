@@ -11,6 +11,7 @@ import type { ToolDef } from "../gateway/types.js";
 import type { Doc, OutlineEntry } from "../doc/types.js";
 import { buildOutline } from "../doc/document.js";
 import { editingTools } from "./toolRunner.js";
+import { destructiveToolDefs } from "./destructiveTools.js";
 import { listTree, getPage, type PageNode } from "../pageRepo.js";
 import {
   listAgentProfiles,
@@ -135,7 +136,11 @@ export async function buildPageAgentConfig(
 ): Promise<AgentConfig> {
   const content = doc ?? (JSON.parse(page.content) as Doc);
   const outline = renderOutline(buildOutline(content));
-  const tools = editingTools.filter((t) => profile.allowedTools.includes(t.name));
+  // Editing + destructive tools, but only the ones this profile was granted (least privilege, §11.2).
+  // Destructive tools that survive the filter are still confirmation-gated by the orchestrator.
+  const tools = [...editingTools, ...destructiveToolDefs].filter((t) =>
+    profile.allowedTools.includes(t.name)
+  );
   const model = profile.model ?? (await getDefaultModel());
 
   const systemPrompt =

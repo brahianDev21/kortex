@@ -3,7 +3,7 @@
 Status of the behavioral features (`features/*.feature`) and SPEC phases. Updated whenever a feature
 is completed. Legend: ✅ done · 🟡 partial · ⬜ todo.
 
-_Last updated: 2026-07-03_ · **8 features done** — Milestone 0 de-risked ✅ (authentication, secret-encryption, model-gateway, agent-block-editing) + page-tree backend + master-agent-chat (now incl. WS interrupt + live confirmation-gating) + prompt-injection-guardrails + page-revisions
+_Last updated: 2026-07-03_ · **8 features done + onboarding backend** — Milestone 0 de-risked ✅ (authentication, secret-encryption, model-gateway, agent-block-editing) + page-tree backend + master-agent-chat (now incl. WS interrupt + live confirmation-gating) + prompt-injection-guardrails + page-revisions + onboarding backend (screens → app shell)
 
 ## Milestone 0 — de-risk the core bet (SPEC §12)
 | Status | Feature | Notes |
@@ -20,7 +20,7 @@ _Last updated: 2026-07-03_ · **8 features done** — Milestone 0 de-risked ✅ 
 | 🟡 | `page-tree` | **Backend done.** `AgentProfile` entity + migration; `pageRepo` tree ops (nested `listTree`, `updatePage`, `movePage` w/ cycle guard, subtree `softDeletePage`); `agentProfileRepo`; ownership service (`createSubpage` → ownership question; `resolveOwnership` keep-parent / spawn-profile); real `/pages` REST (GET tree · POST create/subpage · PATCH · move · DELETE-to-trash · ownership). Live "agent asks the ownership question" in chat defers to `master-agent-chat`. |
 | ✅ | `page-revisions` | **Reverse diffs live.** `PageRevision.diff` now stores an RFC-6902 reverse JSON-patch (via `rfc6902`); `commitEdit` is the single write path for agent + user edits. `reconstructVersion` walks diffs backward from the live head, `undo` pops the newest, `pruneRevisions(30d)` drops the oldest tail (one-shot on startup — no scheduler). Trash: `listTrash` + `restorePage` (subtree, content intact). Routes: `PUT /pages/:id/content`, `GET …/revisions`, `GET …/versions/:n`, `POST …/undo`, `GET /trash`, `POST …/restore`. No schema change. |
 | ✅ | `prompt-injection-guardrails` | **Posture complete.** Confirmation-gated destructive tools (`delete_page`/`bulk_delete`/`large_move`): model proposes → persisted `PendingAction` → user commits via `POST /confirmations/:id` (confirm executes soft-delete/move once, decline discards, 409 on re-resolve). Least-privilege enforced at call time (ungranted tool refused citing `allowedTools`), untrusted page content delimited as `<page_outline untrusted-data>`, tool-call audit trail on `Message.toolCalls`. Import preview-before-commit defers to Phase 2. |
-| ⬜ | `onboarding` | Palette picker, connect model, generate token. Not started. |
+| 🟡 | `onboarding` | **Backend done.** Palette registry (4 SPEC §9 themes graphite/paper/forest/sunset as `:root` CSS-variable token sets) + workspace onboarding accessors (`getWorkspace`/`updateWorkspace`/`completeOnboarding`/`getOnboardingStatus`). Routes: `GET /onboarding/status`, `GET /onboarding/palettes`, `PATCH /workspace` (validated paletteId), `POST /onboarding/model` (encrypts OpenRouter key + sets defaultModel), `POST /onboarding/complete` (gated on palette+model+key → flips `onboarded`). Token stays boot-provisioned (operator copies from console). Proven live end-to-end via curl + Fastify-inject tests. **Palette-picker/connect-model/token-display screens defer to the app-shell slice.** |
 | ⬜ | Web app | React + BlockNote editor, theming, revision/trash UI. No frontend yet. |
 
 ## Later phases

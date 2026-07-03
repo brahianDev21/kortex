@@ -9,6 +9,12 @@ import { isAuthorized, type GetTokenHash } from "./auth/authGuard.js";
 import { listSecretsMasked, storeSecret } from "./secretRepo.js";
 import { maskSecret } from "./crypto/secretCrypto.js";
 import {
+  getOnboardingStatus,
+  updateWorkspace,
+  completeOnboarding,
+} from "./workspaceRepo.js";
+import { PALETTES, isValidPalette } from "./palettes.js";
+import {
   createPage,
   getPage,
   getPageContent,
@@ -22,7 +28,7 @@ import {
 import { createSubpage, resolveOwnership, type OwnershipChoice } from "./pageOwnership.js";
 import { commitEdit, listRevisions, reconstructVersion, undo } from "./revisionRepo.js";
 import type { Doc } from "./doc/types.js";
-import { buildGateway } from "./gateway/factory.js";
+import { buildGateway, OPENROUTER_SECRET } from "./gateway/factory.js";
 import { OpenRouterProvider } from "./gateway/openRouterProvider.js";
 import type { ModelProvider } from "./gateway/types.js";
 import { AgentOrchestrator, type OrchestratorEvent } from "./agent/orchestrator.js";
@@ -243,6 +249,55 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     return outcome.status === "confirmed"
       ? { status: "confirmed", result: outcome.result }
       : { status: "declined" };
+  });
+
+  // --- First-run onboarding (SPEC §8.1, §9) ---
+  // The single-user token is provisioned at boot and pasted by the operator; onboarding only records the
+  // palette, connects the model, and flips `onboarded`. No route reveals or regenerates the token.
+  app.get("/onboarding/status", async () => getOnboardingStatus(opts.masterKey));
+
+  app.get("/onboarding/palettes", async () => ({ palettes: PALETTES }));
+
+  // Set onboarding workspace settings. A bad paletteId is rejected before it is stored.
+  app.patch("/workspace", async (req, reply) => {
+    const { paletteId, defaultModel, name } = (req.body ?? {}) as {
+      paletteId?: unknown;
+      defaultModel?: unknown;
+      name?: unknown;
+    };
+    if (paletteId !== undefined && (typeof paletteId !== "string" || !isValidPalette(paletteId))) {
+      return reply.code(400).send({ error: `unknown paletteId "${String(paletteId)}"` });
+    }
+    await updateWorkspace({
+      ...(typeof paletteId === "string" ? { paletteId } : {}),
+      ...(typeof defaultModel === "string" ? { defaultModel } : {}),
+      ...(typeof name === "string" ? { name } : {}),
+    });
+    return getOnboardingStatus(opts.masterKey);
+  });
+
+  // Connect the OpenRouter key (encrypted at rest) and set the default model in one step (SPEC §8.1).
+  app.post("/onboarding/model", async (req, reply) => {
+    const { apiKey, defaultModel } = (req.body ?? {}) as { apiKey?: unknown; defaultModel?: unknown };
+    if (typeof apiKey !== "string" || !apiKey.trim() || typeof defaultModel !== "string" || !defaultModel) {
+      return reply.code(400).send({ error: "apiKey and defaultModel are required" });
+    }
+    await storeSecret(OPENROUTER_SECRET, apiKey, opts.masterKey);
+    await updateWorkspace({ defaultModel });
+    return getOnboardingStatus(opts.masterKey);
+  });
+
+  // Finish onboarding — only once palette + model + key are all in place.
+  app.post("/onboarding/complete", async (_req, reply) => {
+    const status = await getOnboardingStatus(opts.masterKey);
+    const missing = [
+      !status.paletteId && "paletteId",
+      !status.defaultModel && "defaultModel",
+      !status.hasModelKey && "modelKey",
+    ].filter((m): m is string => Boolean(m));
+    if (missing.length) return reply.code(400).send({ error: "onboarding is incomplete", missing });
+    await completeOnboarding();
+    return { onboarded: true };
   });
 
   // Secrets API — never returns plaintext keys, only masked values (SPEC §11.1/§11.2).

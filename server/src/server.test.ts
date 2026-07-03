@@ -438,6 +438,144 @@ describe("Master-agent chat routes (SPEC §7, §8.2)", () => {
   });
 });
 
+describe("Onboarding routes (SPEC §8.1, §9)", () => {
+  const KEY = randomBytes(32);
+
+  async function buildOnboardingApp() {
+    const oapp = await buildServer({ tokenHash: hashToken(VALID), masterKey: KEY });
+    await oapp.ready();
+    return oapp;
+  }
+
+  beforeEach(async () => {
+    await prisma.secret.deleteMany();
+    await prisma.workspace.deleteMany();
+  });
+
+  it("a fresh backend reports not onboarded with nothing configured", async () => {
+    const oapp = await buildOnboardingApp();
+    const res = await oapp.inject({ method: "GET", url: "/onboarding/status", headers: auth(VALID) });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      onboarded: false,
+      paletteId: null,
+      defaultModel: null,
+      hasModelKey: false,
+    });
+    await oapp.close();
+  });
+
+  it("GET /onboarding/status requires the bearer token", async () => {
+    const oapp = await buildOnboardingApp();
+    const res = await oapp.inject({ method: "GET", url: "/onboarding/status" });
+    expect(res.statusCode).toBe(401);
+    await oapp.close();
+  });
+
+  it("serves the four default palettes with the pinned ids", async () => {
+    const oapp = await buildOnboardingApp();
+    const res = await oapp.inject({ method: "GET", url: "/onboarding/palettes", headers: auth(VALID) });
+    const ids = res.json().palettes.map((p: { id: string }) => p.id);
+    expect(ids).toEqual(["graphite", "paper", "forest", "sunset"]);
+    // each palette carries CSS-variable tokens for the theme provider
+    expect(res.json().palettes[0].tokens["--color-bg"]).toBeTruthy();
+    await oapp.close();
+  });
+
+  it("PATCH /workspace stores a valid palette and rejects an unknown one", async () => {
+    const oapp = await buildOnboardingApp();
+    const ok = await oapp.inject({
+      method: "PATCH",
+      url: "/workspace",
+      headers: auth(VALID),
+      payload: { paletteId: "forest" },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().paletteId).toBe("forest");
+
+    const bad = await oapp.inject({
+      method: "PATCH",
+      url: "/workspace",
+      headers: auth(VALID),
+      payload: { paletteId: "neon" },
+    });
+    expect(bad.statusCode).toBe(400);
+    // the bad value did not overwrite the good one
+    const status = await oapp.inject({ method: "GET", url: "/onboarding/status", headers: auth(VALID) });
+    expect(status.json().paletteId).toBe("forest");
+    await oapp.close();
+  });
+
+  it("POST /onboarding/model stores the key encrypted and sets the default model", async () => {
+    const oapp = await buildOnboardingApp();
+    const res = await oapp.inject({
+      method: "POST",
+      url: "/onboarding/model",
+      headers: auth(VALID),
+      payload: { apiKey: "sk-or-SECRETKEY", defaultModel: "anthropic/claude-sonnet-5" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ hasModelKey: true, defaultModel: "anthropic/claude-sonnet-5" });
+
+    // the key is encrypted at rest — the plaintext never appears in the stored row
+    const row = await prisma.secret.findUnique({ where: { name: OPENROUTER_SECRET } });
+    expect(row).toBeTruthy();
+    expect(JSON.stringify(row)).not.toContain("sk-or-SECRETKEY");
+    await oapp.close();
+  });
+
+  it("POST /onboarding/model rejects a missing key or model", async () => {
+    const oapp = await buildOnboardingApp();
+    const res = await oapp.inject({
+      method: "POST",
+      url: "/onboarding/model",
+      headers: auth(VALID),
+      payload: { apiKey: "sk-or-X" },
+    });
+    expect(res.statusCode).toBe(400);
+    await oapp.close();
+  });
+
+  it("POST /onboarding/complete gates on palette + model + key, then flips onboarded", async () => {
+    const oapp = await buildOnboardingApp();
+
+    // Nothing configured yet → 400 listing everything that's missing.
+    const early = await oapp.inject({
+      method: "POST",
+      url: "/onboarding/complete",
+      headers: auth(VALID),
+    });
+    expect(early.statusCode).toBe(400);
+    expect(early.json().missing).toEqual(["paletteId", "defaultModel", "modelKey"]);
+
+    // Configure palette + model + key.
+    await oapp.inject({
+      method: "PATCH",
+      url: "/workspace",
+      headers: auth(VALID),
+      payload: { paletteId: "sunset" },
+    });
+    await oapp.inject({
+      method: "POST",
+      url: "/onboarding/model",
+      headers: auth(VALID),
+      payload: { apiKey: "sk-or-KEY", defaultModel: "anthropic/claude-sonnet-5" },
+    });
+
+    const done = await oapp.inject({
+      method: "POST",
+      url: "/onboarding/complete",
+      headers: auth(VALID),
+    });
+    expect(done.statusCode).toBe(200);
+    expect(done.json()).toEqual({ onboarded: true });
+
+    const status = await oapp.inject({ method: "GET", url: "/onboarding/status", headers: auth(VALID) });
+    expect(status.json().onboarded).toBe(true);
+    await oapp.close();
+  });
+});
+
 describe("Revision + trash routes (SPEC §6, §8.3)", () => {
   const v0 = [{ id: "b1", type: "paragraph", text: "v0" }];
   const v1 = [{ id: "b1", type: "paragraph", text: "v1" }];

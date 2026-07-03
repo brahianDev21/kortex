@@ -3,7 +3,7 @@
 Status of the behavioral features (`features/*.feature`) and SPEC phases. Updated whenever a feature
 is completed. Legend: ✅ done · 🟡 partial · ⬜ todo.
 
-_Last updated: 2026-07-03_ · **5 features done** — Milestone 0 de-risked ✅ (authentication, secret-encryption, model-gateway, agent-block-editing) + page-tree backend
+_Last updated: 2026-07-03_ · **6 features done** — Milestone 0 de-risked ✅ (authentication, secret-encryption, model-gateway, agent-block-editing) + page-tree backend + master-agent-chat
 
 ## Milestone 0 — de-risk the core bet (SPEC §12)
 | Status | Feature | Notes |
@@ -16,7 +16,7 @@ _Last updated: 2026-07-03_ · **5 features done** — Milestone 0 de-risked ✅ 
 | ✅ | `secret-encryption` | HKDF + AES-256-GCM crypto, master-key loading, encrypted `secretRepo` (store/get/list-masked/rotate) + masked `GET`/`POST /secrets` API. Plaintext never hits the DB or the wire. |
 | ✅ | `authentication` | Single-user bearer token on REST + WS. Token gen + SHA-256 hashed storage, global Fastify guard, WS handshake auth, localhost-by-default. 46 tests. |
 | ✅ | `model-gateway` | Provider-abstracted `ModelGateway`: streaming tool-calling loop, capability-flag gating, per-turn `UsageRecord` logging, decrypted-key safety, mockable for CI. Real `OpenRouterProvider` + SSE decoder (live call manual-only). |
-| ⬜ | `master-agent-chat` | Answer/route, reactive-only, agent labeling. Not started. |
+| ✅ | `master-agent-chat` | **Orchestrator done.** One orchestrator swaps config+toolset: master answers directly or routes to a page agent via the `route_to_page` handoff tool (nested edit loop). `ChatSession`/`Message` persistence (user+assistant, attributed per turn), least-privilege `allowedTools` enforced at call time, untrusted page outline embedded as delimited data, usage tagged (`"master"` sentinel / page profile). `POST /chat`, `GET /agent-label`, WS `/agent-stream` streaming. Reactive-only (no turn runs off a request). Interrupt-over-WS + confirmation-gating defer to later slices. |
 | 🟡 | `page-tree` | **Backend done.** `AgentProfile` entity + migration; `pageRepo` tree ops (nested `listTree`, `updatePage`, `movePage` w/ cycle guard, subtree `softDeletePage`); `agentProfileRepo`; ownership service (`createSubpage` → ownership question; `resolveOwnership` keep-parent / spawn-profile); real `/pages` REST (GET tree · POST create/subpage · PATCH · move · DELETE-to-trash · ownership). Live "agent asks the ownership question" in chat defers to `master-agent-chat`. |
 | ⬜ | `page-revisions` | Reverse-diff history, undo, 30-day prune, trash. Not started. |
 | ⬜ | `prompt-injection-guardrails` | Confirmation-gated destructive tools, least-privilege, untrusted-as-data. Not started. |
@@ -35,6 +35,6 @@ _Last updated: 2026-07-03_ · **5 features done** — Milestone 0 de-risked ✅ 
 | Status | Item | Notes |
 |---|---|---|
 | ✅ | Backend toolchain | `server/` — TypeScript + Vitest (strict). |
-| ✅ | Prisma + SQLite | Schema (Workspace, Secret, UsageRecord, Page, PageRevision, AgentProfile), committed migrations, singleton client. More entities land with their slices. |
+| ✅ | Prisma + SQLite | Schema (Workspace, Secret, UsageRecord, Page, PageRevision, AgentProfile, ChatSession, Message), committed migrations, singleton client. More entities land with their slices. |
 | ✅ | Fastify + WebSocket | `buildServer()` with global auth guard + guarded stub routes; `injectWS`-tested handshake. |
 | ⬜ | Cucumber-js runner | Bind `.feature` scenarios (Vitest-first for now). |

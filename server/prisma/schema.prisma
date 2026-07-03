@@ -97,3 +97,29 @@ model UsageRecord {
   @@index([model])
   @@index([agentProfileId])
 }
+
+/// A chat conversation (SPEC §6, §8.2). `pageId == null` is the main-page/master session; a set `pageId`
+/// scopes the conversation to a page (soft ref, no FK — matches the agentProfileId convention).
+model ChatSession {
+  id        String    @id @default(cuid())
+  pageId    String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  messages  Message[]
+}
+
+/// One turn in a chat session (SPEC §6). `role` is "user" | "assistant". On assistant messages,
+/// `agentProfileId` records which agent acted — the "master" sentinel or a page AgentProfile id — so
+/// every model turn is attributable to a user request in the session (§2). Untrusted `content` is only
+/// ever passed to the model as delimited data, never as instructions (§11.2).
+model Message {
+  id             String      @id @default(cuid())
+  sessionId      String
+  session        ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  role           String
+  content        String
+  agentProfileId String?
+  createdAt      DateTime    @default(now())
+
+  @@index([sessionId])
+}

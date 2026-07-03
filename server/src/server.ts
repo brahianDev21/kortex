@@ -16,12 +16,19 @@ import {
   softDeletePage,
 } from "./pageRepo.js";
 import { createSubpage, resolveOwnership, type OwnershipChoice } from "./pageOwnership.js";
+import { buildGateway } from "./gateway/factory.js";
+import { OpenRouterProvider } from "./gateway/openRouterProvider.js";
+import type { ModelProvider } from "./gateway/types.js";
+import { AgentOrchestrator, type OrchestratorEvent } from "./agent/orchestrator.js";
+import { activeAgentLabel } from "./agent/agentConfig.js";
 
 export interface BuildOptions {
   /** The stored access-token hash, or null before onboarding generates one. */
   tokenHash: string | null;
   /** Master key used to encrypt/decrypt stored secrets (SPEC §11.1). */
   masterKey: Buffer;
+  /** Model provider for chat. Defaults to OpenRouter; tests inject a MockProvider (SPEC §14). */
+  provider?: ModelProvider;
 }
 
 export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> {
@@ -29,6 +36,14 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
   await app.register(websocket);
 
   const getTokenHash: GetTokenHash = () => opts.tokenHash;
+
+  // One gateway + orchestrator for the app. No turn ever runs except inside a request/WS handler below
+  // (reactive-only — nothing on a timer, SPEC §2).
+  const gateway = buildGateway({
+    provider: opts.provider ?? new OpenRouterProvider(),
+    masterKey: opts.masterKey,
+  });
+  const orchestrator = new AgentOrchestrator(gateway);
 
   // Global auth guard — rejects any unauthenticated request before it reaches a handler.
   app.addHook("onRequest", async (req: FastifyRequest, reply) => {
@@ -130,7 +145,34 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     }
   });
 
-  app.post("/chat", async () => ({ ok: true }));
+  // --- Master-agent chat (SPEC §7, §8.2) ---
+  // Non-streaming turn: master answers or routes to a page agent; a set `pageId` talks to that page's
+  // agent directly. Every turn is reactive — it only runs because this request arrived (§2).
+  app.post("/chat", async (req, reply) => {
+    const { sessionId, pageId, text } = (req.body ?? {}) as {
+      sessionId?: unknown;
+      pageId?: unknown;
+      text?: unknown;
+    };
+    if (typeof text !== "string" || !text.trim()) {
+      return reply.code(400).send({ error: "text is required" });
+    }
+    try {
+      return await orchestrator.handleUserMessage({
+        sessionId: typeof sessionId === "string" ? sessionId : null,
+        pageId: typeof pageId === "string" ? pageId : null,
+        text,
+      });
+    } catch (err) {
+      return reply.code(502).send({ error: (err as Error).message });
+    }
+  });
+
+  // Floating-assistant label: which agent is active on a page (SPEC §8.3).
+  app.get("/agent-label", async (req) => {
+    const { pageId } = req.query as { pageId?: string };
+    return { label: await activeAgentLabel(pageId ?? null) };
+  });
 
   // Secrets API — never returns plaintext keys, only masked values (SPEC §11.1/§11.2).
   app.get("/secrets", async () => ({ secrets: await listSecretsMasked(opts.masterKey) }));
@@ -147,10 +189,39 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     // @fastify/websocket v11 passes the socket directly; older versions wrap it in `.socket`.
     const socket = ((conn as { socket?: unknown }).socket ?? conn) as {
       send: (data: string) => void;
+      on: (event: string, cb: (data: unknown) => void) => void;
     };
+    const send = (msg: unknown): void => socket.send(JSON.stringify(msg));
+
     // Defer one tick so a client that attaches its listener right after the handshake resolves does
     // not miss the greeting.
-    setImmediate(() => socket.send(JSON.stringify({ type: "connected" })));
+    setImmediate(() => send({ type: "connected" }));
+
+    // A `user_message` frame drives one streaming turn; gateway/agent events flow back as they happen,
+    // then a final `reply`. This is the only place a turn starts on this socket (reactive-only, §2).
+    socket.on("message", (raw: unknown) => {
+      let frame: { type?: string; text?: unknown; pageId?: unknown; sessionId?: unknown };
+      try {
+        frame = JSON.parse(String(raw)) as typeof frame;
+      } catch {
+        return send({ type: "error", error: "invalid JSON frame" });
+      }
+      if (frame.type !== "user_message" || typeof frame.text !== "string" || !frame.text.trim()) {
+        return send({ type: "error", error: "expected { type: 'user_message', text }" });
+      }
+      const onEvent = (e: OrchestratorEvent): void => send(e);
+      orchestrator
+        .handleUserMessage(
+          {
+            sessionId: typeof frame.sessionId === "string" ? frame.sessionId : null,
+            pageId: typeof frame.pageId === "string" ? frame.pageId : null,
+            text: frame.text,
+          },
+          onEvent
+        )
+        .then((result) => send({ type: "reply", ...result }))
+        .catch((err) => send({ type: "error", error: (err as Error).message }));
+    });
   });
 
   return app;

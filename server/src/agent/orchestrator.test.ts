@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Master-agent chat + routing, fully deterministic via MockProvider (master-agent-chat.feature, SPEC §14).
+// Covers: master answers directly, master routes to a page agent that edits, agent labeling, reactive-
+// only (no request ⇒ no calls), and attribution (user+assistant messages tied to the session).
+import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import { prisma } from "../db.js";
+import { ModelGateway } from "../gateway/modelGateway.js";
+import { MockProvider } from "../gateway/mockProvider.js";
+import { recordUsage } from "../usageRepo.js";
+import { AgentOrchestrator } from "./orchestrator.js";
+import { activeAgentLabel } from "./agentConfig.js";
+import { createPage, getPageContent } from "../pageRepo.js";
+import { createAgentProfile } from "../agentProfileRepo.js";
+import { findBlock } from "../doc/document.js";
+import { listMessages } from "../chatRepo.js";
+import type { StreamEvent, ToolCall } from "../gateway/types.js";
+import type { Doc } from "../doc/types.js";
+
+const FULL = { supportsTools: true, supportsStreaming: true };
+
+const textTurn = (text: string): StreamEvent[] => [
+  { type: "text", delta: text },
+  { type: "usage", tokensIn: 5, tokensOut: 3, costUsd: 0.0004 },
+  { type: "done", finishReason: "stop" },
+];
+const toolTurn = (call: ToolCall): StreamEvent[] => [
+  { type: "tool_call", toolCall: call },
+  { type: "usage", tokensIn: 8, tokensOut: 2, costUsd: 0.0003 },
+  { type: "done", finishReason: "tool_calls" },
+];
+
+const gatewayWith = (provider: MockProvider) =>
+  new ModelGateway({
+    provider,
+    getApiKey: async () => "sk-or-TEST",
+    recordUsage,
+    logger: { warn: () => {} },
+  });
+
+const financeDoc = (): Doc => [
+  { id: "b_01", type: "h1", text: "Budget" },
+  { id: "b_02", type: "paragraph", text: "Rent is the largest monthly cost" },
+];
+
+beforeEach(async () => {
+  await prisma.message.deleteMany();
+  await prisma.chatSession.deleteMany();
+  await prisma.pageRevision.deleteMany();
+  await prisma.page.deleteMany();
+  await prisma.agentProfile.deleteMany();
+  await prisma.usageRecord.deleteMany();
+});
+afterAll(async () => {
+  await prisma.$disconnect();
+});
+
+describe("AgentOrchestrator (master-agent-chat)", () => {
+  it("master answers a general question directly and logs usage for the master agent", async () => {
+    const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("Hello! How can I help?")] });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const result = await orch.handleUserMessage({ text: "hi there" });
+
+    expect(result.reply).toBe("Hello! How can I help?");
+    expect(result.activeAgent).toBe("master agent");
+    expect(result.routedTo).toBeNull();
+    const usage = await prisma.usageRecord.findMany();
+    expect(usage).toHaveLength(1);
+    expect(usage[0]?.agentProfileId).toBe("master");
+    // no page was touched
+    expect(await prisma.pageRevision.count()).toBe(0);
+  });
+
+  it("master routes a request to the page agent, which edits the page", async () => {
+    const finance = await createAgentProfile({
+      name: "Finance",
+      allowedTools: ["read_block", "apply_edits"],
+    });
+    const page = await createPage({
+      title: "Finance",
+      content: financeDoc(),
+      agentProfileId: finance.id,
+    });
+
+    // Turn order: master routes → Finance reads → Finance edits → Finance final → master final.
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [
+        toolTurn({
+          id: "m1",
+          name: "route_to_page",
+          arguments: { pageId: page.id, instruction: "add a row to the Finance budget" },
+        }),
+        toolTurn({ id: "f1", name: "read_block", arguments: { id: "b_02" } }),
+        toolTurn({
+          id: "f2",
+          name: "apply_edits",
+          arguments: {
+            ops: [{ kind: "update_block", id: "b_02", patch: { text: "Rent, Groceries" } }],
+            summary: "add a row",
+          },
+        }),
+        textTurn("Added the row."),
+        textTurn("Done — the Finance agent added the row."),
+      ],
+    });
+
+    const events: string[] = [];
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+    const result = await orch.handleUserMessage({ text: "add a row to my Finance budget" }, (e) =>
+      events.push(e.type)
+    );
+
+    // master routed and produced the final reply
+    expect(result.routedTo).toBe(page.id);
+    expect(result.reply).toBe("Done — the Finance agent added the row.");
+    // the Finance agent actually performed the edit, transactionally, with one revision
+    expect(findBlock((await getPageContent(page.id))!, "b_02")?.text).toBe("Rent, Groceries");
+    const revs = await prisma.pageRevision.findMany({ where: { pageId: page.id } });
+    expect(revs).toHaveLength(1);
+    expect(revs[0]?.author).toBe("agent");
+    expect(revs[0]?.agentProfileId).toBe(finance.id);
+    // usage is attributed to BOTH the master and the Finance agent
+    const agents = (await prisma.usageRecord.findMany()).map((u) => u.agentProfileId);
+    expect(agents).toContain("master");
+    expect(agents).toContain(finance.id);
+    // the WS stream saw the handoff marker
+    expect(events).toContain("agent_switch");
+  });
+
+  it("labels the active agent for the floating assistant", async () => {
+    const finance = await createAgentProfile({ name: "Finance" });
+    const page = await createPage({ title: "Finance", agentProfileId: finance.id });
+    expect(await activeAgentLabel(page.id)).toBe("Finance agent");
+    expect(await activeAgentLabel(null)).toBe("master agent");
+  });
+
+  it("is reactive: with no user message, no model call and no usage happen", async () => {
+    const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("should not run")] });
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const _orch = new AgentOrchestrator(gatewayWith(provider));
+    // deliberately send nothing
+    await new Promise((r) => setTimeout(r, 20));
+    expect(provider.seenMessages).toHaveLength(0);
+    expect(await prisma.usageRecord.count()).toBe(0);
+  });
+
+  it("attributes each turn to the session: persists user + assistant messages", async () => {
+    const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("Sure.")] });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const result = await orch.handleUserMessage({ text: "what can you do?" });
+    const msgs = await listMessages(result.sessionId);
+    expect(msgs.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(msgs[0]?.content).toBe("what can you do?");
+    expect(msgs[1]?.content).toBe("Sure.");
+    expect(msgs[1]?.agentProfileId).toBe("master");
+  });
+
+  it("enforces least privilege: a page agent without apply_edits cannot mutate the page", async () => {
+    const readonly = await createAgentProfile({ name: "Viewer", allowedTools: ["read_block"] });
+    const page = await createPage({
+      title: "Notes",
+      content: financeDoc(),
+      agentProfileId: readonly.id,
+    });
+    // The model tries to edit, but apply_edits isn't in the toolset — the gateway won't run it.
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [
+        toolTurn({
+          id: "x1",
+          name: "apply_edits",
+          arguments: { ops: [{ kind: "update_block", id: "b_02", patch: { text: "hacked" } }] },
+        }),
+        textTurn("I can only read this page."),
+      ],
+    });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+    await orch.handleUserMessage({ pageId: page.id, text: "change the rent line" });
+
+    // page unchanged, no revision written
+    expect(findBlock((await getPageContent(page.id))!, "b_02")?.text).toBe(
+      "Rent is the largest monthly cost"
+    );
+    expect(await prisma.pageRevision.count()).toBe(0);
+  });
+});

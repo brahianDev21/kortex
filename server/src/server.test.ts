@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Integration tests for the auth guard across the authentication.feature route table.
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "./server.js";
 import { generateToken, hashToken } from "./auth/token.js";
 import { prisma } from "./db.js";
+import { MockProvider } from "./gateway/mockProvider.js";
+import { storeSecret } from "./secretRepo.js";
+import { OPENROUTER_SECRET } from "./gateway/factory.js";
+import { createPage } from "./pageRepo.js";
+import { createAgentProfile } from "./agentProfileRepo.js";
+import type { StreamEvent } from "./gateway/types.js";
 
 const VALID = generateToken();
 let app: FastifyInstance;
@@ -193,6 +199,106 @@ describe("Page tree routes (SPEC §7, §8.3)", () => {
       payload: { choice: "bogus" },
     });
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe("Master-agent chat routes (SPEC §7, §8.2)", () => {
+  const KEY = randomBytes(32);
+  const textTurn = (t: string): StreamEvent[] => [
+    { type: "text", delta: t },
+    { type: "usage", tokensIn: 4, tokensOut: 2, costUsd: 0.0002 },
+    { type: "done", finishReason: "stop" },
+  ];
+
+  async function buildChatApp(turns: StreamEvent[][]) {
+    const provider = new MockProvider({
+      capabilities: { supportsTools: true, supportsStreaming: true },
+      turns,
+    });
+    const chatApp = await buildServer({ tokenHash: hashToken(VALID), masterKey: KEY, provider });
+    await chatApp.ready();
+    return chatApp;
+  }
+
+  beforeEach(async () => {
+    await prisma.message.deleteMany();
+    await prisma.chatSession.deleteMany();
+    await prisma.pageRevision.deleteMany();
+    await prisma.page.deleteMany();
+    await prisma.agentProfile.deleteMany();
+    await prisma.usageRecord.deleteMany();
+    await prisma.secret.deleteMany();
+    await storeSecret(OPENROUTER_SECRET, "sk-or-TESTKEY", KEY);
+  });
+
+  it("POST /chat: master answers and returns a reply + sessionId", async () => {
+    const chatApp = await buildChatApp([textTurn("Hello from the master agent.")]);
+    const res = await chatApp.inject({
+      method: "POST",
+      url: "/chat",
+      headers: auth(VALID),
+      payload: { text: "hi" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().reply).toBe("Hello from the master agent.");
+    expect(res.json().activeAgent).toBe("master agent");
+    expect(res.json().sessionId).toBeTruthy();
+    await chatApp.close();
+  });
+
+  it("POST /chat: rejects an empty message with 400", async () => {
+    const chatApp = await buildChatApp([textTurn("unused")]);
+    const res = await chatApp.inject({
+      method: "POST",
+      url: "/chat",
+      headers: auth(VALID),
+      payload: { text: "  " },
+    });
+    expect(res.statusCode).toBe(400);
+    await chatApp.close();
+  });
+
+  it("GET /agent-label: labels the page's owning agent", async () => {
+    const chatApp = await buildChatApp([]);
+    const agent = await createAgentProfile({ name: "Finance" });
+    const page = await createPage({ title: "Finance", agentProfileId: agent.id });
+
+    const onPage = await chatApp.inject({
+      method: "GET",
+      url: `/agent-label?pageId=${page.id}`,
+      headers: auth(VALID),
+    });
+    expect(onPage.json().label).toBe("Finance agent");
+
+    const mainPage = await chatApp.inject({
+      method: "GET",
+      url: "/agent-label",
+      headers: auth(VALID),
+    });
+    expect(mainPage.json().label).toBe("master agent");
+    await chatApp.close();
+  });
+
+  it("WS /agent-stream: a user_message drives a streaming turn ending in a reply", async () => {
+    const chatApp = await buildChatApp([textTurn("Streamed answer.")]);
+    const client = await chatApp.injectWS(`/agent-stream?access_token=${VALID}`);
+
+    const reply = await new Promise<Record<string, unknown>>((resolve) => {
+      const seen: Array<Record<string, unknown>> = [];
+      client.on("message", (data: unknown) => {
+        const msg = JSON.parse(String(data)) as Record<string, unknown>;
+        seen.push(msg);
+        if (msg.type === "connected") {
+          client.send(JSON.stringify({ type: "user_message", text: "hi" }));
+        }
+        if (msg.type === "reply") resolve(msg);
+      });
+    });
+
+    expect(reply.reply).toBe("Streamed answer.");
+    expect(reply.activeAgent).toBe("master agent");
+    client.terminate();
+    await chatApp.close();
   });
 });
 

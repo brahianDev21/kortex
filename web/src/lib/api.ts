@@ -3,6 +3,7 @@
 // the stored token so the app falls back to the connect screen. Same-origin in dev via the Vite proxy.
 import { useAuth } from "../state/auth";
 import type { Palette } from "./theme";
+import type { Doc } from "./blocks";
 
 export class ApiError extends Error {
   constructor(
@@ -16,10 +17,13 @@ export class ApiError extends Error {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const { token } = useAuth.getState();
+  // Only declare a JSON body when we actually send one — Fastify rejects an empty body that still
+  // carries `Content-Type: application/json` (e.g. a body-less DELETE or POST) with a 400.
+  const hasBody = init?.body != null;
   const res = await fetch(path, {
     ...init,
     headers: {
-      "Content-Type": "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...init?.headers,
     },
@@ -59,6 +63,27 @@ export interface ChatReply {
   interrupted: boolean;
 }
 
+/** A page row from the backend (a subset of the Prisma Page we actually use). */
+export interface PageMeta {
+  id: string;
+  parentId: string | null;
+  title: string;
+  icon: string | null;
+  agentProfileId: string | null;
+  order: number;
+  deletedAt: string | null;
+}
+
+/** A page plus its nested children — the shape `GET /pages` returns. */
+export type PageNode = PageMeta & { children: PageNode[] };
+
+/** Raised when a subpage is created under an agent-owned parent (SPEC §7). */
+export interface OwnershipQuestion {
+  parentAgentProfileId: string;
+}
+
+export type OwnershipChoice = "parent" | "new";
+
 export const api = {
   status: () => request<OnboardingStatus>("/onboarding/status"),
   palettes: () => request<{ palettes: Palette[] }>("/onboarding/palettes").then((r) => r.palettes),
@@ -77,5 +102,46 @@ export const api = {
     request<ChatReply>("/chat", {
       method: "POST",
       body: JSON.stringify({ text, sessionId }),
+    }),
+
+  // --- Pages (SPEC §6, §8.3) ---
+  tree: () => request<{ pages: PageNode[] }>("/pages").then((r) => r.pages),
+  // There is no single-page GET; version 0 is the live content.
+  pageContent: (id: string) =>
+    request<{ content: Doc }>(`/pages/${id}/versions/0`).then((r) => r.content),
+  createPage: (title = "Untitled") =>
+    request<{ page: PageMeta; ownershipQuestion: OwnershipQuestion | null }>("/pages", {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    }),
+  createSubpage: (parentId: string, title = "Untitled") =>
+    request<{ page: PageMeta; ownershipQuestion: OwnershipQuestion | null }>("/pages", {
+      method: "POST",
+      body: JSON.stringify({ title, parentId }),
+    }),
+  renamePage: (id: string, title: string) =>
+    request<{ page: PageMeta }>(`/pages/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+  movePage: (id: string, parentId: string | null, order?: number) =>
+    request<{ page: PageMeta }>(`/pages/${id}/move`, {
+      method: "POST",
+      body: JSON.stringify({ parentId, ...(order !== undefined ? { order } : {}) }),
+    }),
+  trashPage: (id: string) =>
+    request<{ trashed: number }>(`/pages/${id}`, { method: "DELETE" }),
+  listTrash: () => request<{ pages: PageMeta[] }>("/trash").then((r) => r.pages),
+  restorePage: (id: string) =>
+    request<{ restored: number }>(`/pages/${id}/restore`, { method: "POST" }),
+  saveContent: (id: string, content: Doc) =>
+    request<{ revisionId: string }>(`/pages/${id}/content`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    }),
+  resolveOwnership: (id: string, choice: OwnershipChoice) =>
+    request<{ page: PageMeta; createdProfileId: string | null }>(`/pages/${id}/ownership`, {
+      method: "POST",
+      body: JSON.stringify({ choice }),
     }),
 };

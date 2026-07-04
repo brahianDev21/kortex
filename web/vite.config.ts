@@ -16,6 +16,7 @@ export default defineConfig({
       "/workspace": BACKEND,
       "/secrets": BACKEND,
       "/pages": BACKEND,
+      "/trash": BACKEND,
       "/chat": BACKEND,
       "/agent-label": BACKEND,
       "/confirmations": BACKEND,

@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Structural fit for BlockNote inside the Kortex shell. Colours come from the theme object passed to
+ * <BlockNoteView> (all references to our --color-* tokens); this file only handles layout/typography so
+ * the editor reads like the rest of the app. */
+
+.bn-editor {
+  padding-inline: 0;
+  font-family: var(--font-sans);
+}
+
+/* Headings in the display face, matching page titles and the rest of the chrome. */
+.bn-block-content[data-content-type="heading"] {
+  font-family: var(--font-display);
+  letter-spacing: -0.01em;
+}
+
+/* Code blocks and inline code in the mono face. */
+.bn-block-content[data-content-type="codeBlock"],
+.bn-inline-content code {
+  font-family: var(--font-mono);
+}
+
+/* The empty-page prompt uses our faint token rather than BlockNote's default grey. */
+.bn-editor .bn-block-content[data-is-empty-and-focused] p::before,
+.bn-editor .bn-inline-content:empty::before {
+  color: var(--color-faint);
+}

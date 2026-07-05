@@ -2,10 +2,11 @@
 // The workspace frame (SPEC §8.2, §8.3): a page-tree sidebar on the left; the main area shows the master
 // chat (Home), a page in the block editor, or the trash. Selecting a page in the tree opens it; "Home"
 // returns to the master-agent command surface.
-import { useRef, useState } from "react";
-import { api, ApiError, type OnboardingStatus, type PageNode, type PageMeta } from "../lib/api";
+import { useEffect, useRef, useState } from "react";
+import { type OnboardingStatus, type PageNode, type PageMeta } from "../lib/api";
 import { useAuth } from "../state/auth";
 import { useTree, useInvalidateTree } from "../lib/queries";
+import { useAgentChat, type Turn, type Confirmation } from "../lib/useAgentChat";
 import { Brand, Button, Tag, Spinner } from "../ui";
 import { PageTree } from "./PageTree";
 import { PageEditor } from "./PageEditor";
@@ -103,54 +104,34 @@ function findNode(tree: PageNode[], id: string): PageMeta | null {
 }
 
 // --- Master-agent chat (Home) --------------------------------------------
-
-interface Turn {
-  id: number;
-  role: "you" | "agent" | "system";
-  text: string;
-  agent?: string;
-}
+// Wired to the streaming WebSocket (SPEC §7.2): the reply repaints live, a Stop button interrupts the
+// turn mid-flight, and confirmation-gated proposals surface inline for the user to commit or discard.
 
 function HomeChat({ model }: { model: string | null }): JSX.Element {
-  const [turns, setTurns] = useState<Turn[]>([]);
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [activeAgent, setActiveAgent] = useState("master agent");
+  const { turns, confirmations, activeAgent, streaming, send, interrupt, resolve } = useAgentChat();
   const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
-  const nextId = useRef(1);
   const scroller = useRef<HTMLDivElement>(null);
 
-  function push(turn: Omit<Turn, "id">): void {
-    setTurns((prev) => [...prev, { ...turn, id: nextId.current++ }]);
-    requestAnimationFrame(() => scroller.current?.scrollTo({ top: 1e9, behavior: "smooth" }));
-  }
+  // Follow the tail as tokens stream in and as new turns / confirmations arrive.
+  useEffect(() => {
+    scroller.current?.scrollTo({ top: 1e9, behavior: "smooth" });
+  }, [turns, confirmations]);
 
-  async function send(): Promise<void> {
+  function submit(): void {
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text || streaming) return;
     setDraft("");
-    setSending(true);
-    push({ role: "you", text });
-    try {
-      const reply = await api.chat(text, sessionId);
-      setSessionId(reply.sessionId);
-      setActiveAgent(reply.activeAgent);
-      push({ role: "agent", text: reply.reply || "(no reply)", agent: reply.activeAgent });
-    } catch (err) {
-      const message =
-        err instanceof ApiError ? err.message : "Couldn’t reach the model. Check your key in setup.";
-      push({ role: "system", text: message });
-    } finally {
-      setSending(false);
-    }
+    send(text);
   }
 
   function onKeyDown(e: React.KeyboardEvent): void {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void send();
+      submit();
     }
   }
+
+  const pending = confirmations.filter((c) => c.state === "pending");
 
   return (
     <div className="grid h-full grid-rows-[auto_1fr_auto]">
@@ -168,6 +149,9 @@ function HomeChat({ model }: { model: string | null }): JSX.Element {
           ) : (
             turns.map((t) => <Bubble key={t.id} turn={t} />)
           )}
+          {confirmations.map((c) => (
+            <ConfirmCard key={c.id} confirmation={c} onResolve={resolve} />
+          ))}
         </div>
       </div>
 
@@ -181,14 +165,55 @@ function HomeChat({ model }: { model: string | null }): JSX.Element {
             placeholder="Ask your workspace to do something…"
             className="max-h-40 flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-text placeholder:text-faint focus:outline-none"
           />
-          <Button onClick={send} disabled={!draft.trim() || sending} className="shrink-0">
-            {sending ? "…" : "Send"}
-          </Button>
+          {streaming ? (
+            <Button variant="ghost" onClick={interrupt} className="shrink-0">
+              Stop
+            </Button>
+          ) : (
+            <Button onClick={submit} disabled={!draft.trim()} className="shrink-0">
+              Send
+            </Button>
+          )}
         </div>
         <p className="mx-auto mt-2 max-w-2xl px-1 font-mono text-[0.7rem] text-faint">
-          Enter to send · Shift+Enter for a new line
+          {pending.length > 0
+            ? `${pending.length} action${pending.length > 1 ? "s" : ""} awaiting your confirmation`
+            : "Enter to send · Shift+Enter for a new line"}
         </p>
       </div>
+    </div>
+  );
+}
+
+function ConfirmCard({
+  confirmation,
+  onResolve,
+}: {
+  confirmation: Confirmation;
+  onResolve: (id: string, decision: "confirm" | "decline") => void;
+}): JSX.Element {
+  const { id, tool, args, state } = confirmation;
+  const resolved = state !== "pending";
+  return (
+    <div className="themed mx-auto w-full max-w-md rounded-xl border border-border bg-surface-2 p-4">
+      <div className="flex items-center gap-2 text-sm text-text">
+        <span>Confirm</span> <Tag>{tool}</Tag>
+      </div>
+      <pre className="mt-2 max-h-40 overflow-auto rounded border border-border bg-surface px-3 py-2 font-mono text-[0.7rem] text-muted">
+        {JSON.stringify(args, null, 2)}
+      </pre>
+      {resolved ? (
+        <p className="mt-3 text-xs text-faint">
+          {state === "confirmed" ? "Confirmed — running." : "Declined."}
+        </p>
+      ) : (
+        <div className="mt-3 flex justify-end gap-2">
+          <Button variant="ghost" onClick={() => onResolve(id, "decline")}>
+            Decline
+          </Button>
+          <Button onClick={() => onResolve(id, "confirm")}>Confirm</Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -219,6 +244,9 @@ function Bubble({ turn }: { turn: Turn }): JSX.Element {
     );
   }
   const you = turn.role === "you";
+  // An agent bubble that is still empty while streaming shows a spinner instead of a blank line; a tool
+  // hint replaces it while the model runs a tool this turn.
+  const emptyStreaming = turn.streaming && !turn.text;
   return (
     <div className={you ? "flex justify-end" : "flex flex-col gap-1"}>
       {!you && turn.agent && <span className="font-mono text-[0.7rem] text-faint">{turn.agent}</span>}
@@ -229,8 +257,19 @@ function Bubble({ turn }: { turn: Turn }): JSX.Element {
             : "max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-text"
         }
       >
-        {turn.text}
+        {emptyStreaming ? (
+          <Spinner label={turn.tool ? `using ${turn.tool}…` : "thinking…"} />
+        ) : (
+          <>
+            {turn.text}
+            {turn.streaming && <span className="ml-0.5 inline-block animate-pulse text-accent">▋</span>}
+          </>
+        )}
       </div>
+      {turn.tool && !emptyStreaming && turn.streaming && (
+        <span className="font-mono text-[0.7rem] text-faint">using {turn.tool}…</span>
+      )}
+      {turn.interrupted && <span className="font-mono text-[0.7rem] text-faint">interrupted</span>}
     </div>
   );
 }

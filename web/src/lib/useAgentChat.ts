@@ -200,6 +200,15 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
   }
 }
 
+export interface AgentChatOptions {
+  /** Bind the chat to a page — included in `user_message` frames and gates `onTurnComplete`. */
+  pageId?: string | null;
+  /** Fires once per terminal `reply` frame when `pageId` is truthy. Useful for reloading page state. */
+  onTurnComplete?: () => void;
+  /** Override the initial active agent label (defaults to `INITIAL_CHAT.activeAgent`). */
+  initialAgent?: string;
+}
+
 export interface AgentChat {
   turns: Turn[];
   confirmations: Confirmation[];
@@ -210,15 +219,27 @@ export interface AgentChat {
   resolve: (id: string, decision: ConfirmDecision) => void;
 }
 
-export function useAgentChat(): AgentChat {
-  const [state, dispatch] = useReducer(chatReducer, INITIAL_CHAT);
+export function useAgentChat(options?: AgentChatOptions): AgentChat {
+  const [state, dispatch] = useReducer(
+    chatReducer,
+    INITIAL_CHAT,
+    (init) => ({ ...init, activeAgent: options?.initialAgent ?? init.activeAgent })
+  );
   const clientRef = useRef<AgentStreamClient | null>(null);
   // Mirror sessionId in a ref so `send` stays a stable callback without re-subscribing the socket.
   const sessionRef = useRef<string | null>(null);
+  // Mirror `options` so the stable onFrame callback always reads fresh values without re-subscribing.
+  const optionsRef = useRef<AgentChatOptions | undefined>(options);
+  optionsRef.current = options;
   sessionRef.current = state.sessionId;
 
   if (clientRef.current === null) {
-    clientRef.current = new AgentStreamClient((frame) => dispatch({ kind: "frame", frame }));
+    clientRef.current = new AgentStreamClient((frame) => {
+      dispatch({ kind: "frame", frame });
+      if (frame.type === "reply" && optionsRef.current?.pageId) {
+        optionsRef.current.onTurnComplete?.();
+      }
+    });
   }
 
   useEffect(() => {
@@ -230,7 +251,12 @@ export function useAgentChat(): AgentChat {
     const text = raw.trim();
     if (!text) return;
     dispatch({ kind: "user_send", text });
-    clientRef.current?.send({ type: "user_message", text, sessionId: sessionRef.current });
+    clientRef.current?.send({
+      type: "user_message",
+      text,
+      sessionId: sessionRef.current,
+      pageId: optionsRef.current?.pageId ?? null,
+    });
   }, []);
 
   const interrupt = useCallback(() => {

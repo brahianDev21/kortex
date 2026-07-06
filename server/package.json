@@ -8,6 +8,7 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:features": "node scripts/runFeatures.mjs",
     "typecheck": "tsc --noEmit",
     "prisma:generate": "prisma generate",
     "migrate": "prisma migrate deploy",
@@ -20,6 +21,7 @@
     "rfc6902": "^5.2.0"
   },
   "devDependencies": {
+    "@cucumber/cucumber": "^11.3.0",
     "@types/node": "^22.10.2",
     "prisma": "^6.1.0",
     "tsx": "^4.19.2",

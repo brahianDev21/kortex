@@ -4,7 +4,7 @@
 // backend's simplified block model by lib/blocks.ts. The editor is themed from our palette variables, so it
 // repaints with the rest of the chrome.
 import { useCallback, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
 import type { PartialBlock } from "@blocknote/core";
@@ -12,7 +12,10 @@ import "@blocknote/mantine/style.css";
 import "../blocknote-theme.css";
 import { api, type PageMeta } from "../lib/api";
 import { docToBlockNote, blockNoteToDoc, type BNBlock, type Doc } from "../lib/blocks";
-import { Spinner } from "../ui";
+import { useAgentChat } from "../lib/useAgentChat";
+import { Button, Spinner, Tag } from "../ui";
+import { AgentChatPanel } from "./AgentChatPanel";
+import { RevisionHistory } from "./RevisionHistory";
 
 // Every colour is a reference to our palette tokens, so switching palette repaints the editor too.
 const EDITOR_THEME = {
@@ -34,10 +37,24 @@ const EDITOR_THEME = {
 type SaveState = "idle" | "saving" | "saved";
 
 export function PageEditor({ page, onRenamed }: { page: PageMeta; onRenamed: () => void }): JSX.Element {
+  const queryClient = useQueryClient();
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  // Bumped after an undo/restore to force the editor to remount from the refetched content — BlockNote
+  // holds its own state, so a bare query refetch alone won't repaint it.
+  const [reloadNonce, setReloadNonce] = useState(0);
+
   const contentQ = useQuery({
     queryKey: ["page", page.id, "content"],
     queryFn: () => api.pageContent(page.id),
   });
+
+  const reload = useCallback(async () => {
+    // invalidateQueries resolves after the refetch settles, so the new content is in cache before we
+    // change the remount key below.
+    await queryClient.invalidateQueries({ queryKey: ["page", page.id, "content"] });
+    setReloadNonce((n) => n + 1);
+  }, [queryClient, page.id]);
 
   if (contentQ.isLoading) {
     return (
@@ -53,18 +70,39 @@ export function PageEditor({ page, onRenamed }: { page: PageMeta; onRenamed: () 
       </div>
     );
   }
-  // Remount the editor per page so each opens with its own content.
-  return <EditorPane key={page.id} page={page} initialDoc={contentQ.data!} onRenamed={onRenamed} />;
+  // Remount the editor per page (and per reload) so each opens with its own content.
+  return (
+    <>
+      <EditorPane
+        key={`${page.id}:${reloadNonce}`}
+        page={page}
+        initialDoc={contentQ.data!}
+        onRenamed={onRenamed}
+        onOpenHistory={() => setHistoryOpen(true)}
+        onOpenAssistant={() => setAssistantOpen(true)}
+      />
+      {historyOpen && (
+        <RevisionHistory pageId={page.id} onClose={() => setHistoryOpen(false)} onReload={reload} />
+      )}
+      {assistantOpen && (
+        <PageAssistant pageId={page.id} onClose={() => setAssistantOpen(false)} onReload={reload} />
+      )}
+    </>
+  );
 }
 
 function EditorPane({
   page,
   initialDoc,
   onRenamed,
+  onOpenHistory,
+  onOpenAssistant,
 }: {
   page: PageMeta;
   initialDoc: Doc;
   onRenamed: () => void;
+  onOpenHistory: () => void;
+  onOpenAssistant: () => void;
 }): JSX.Element {
   const initialContent = useMemo(() => {
     const blocks = docToBlockNote(initialDoc);
@@ -95,7 +133,15 @@ function EditorPane({
     <div className="mx-auto flex h-full max-w-3xl flex-col px-6 py-8">
       <div className="flex items-baseline justify-between gap-4">
         <TitleField page={page} onRenamed={onRenamed} />
-        <SaveBadge state={saveState} />
+        <div className="flex shrink-0 items-center gap-3">
+          <SaveBadge state={saveState} />
+          <Button variant="ghost" onClick={onOpenAssistant}>
+            Assistant
+          </Button>
+          <Button variant="ghost" onClick={onOpenHistory}>
+            History
+          </Button>
+        </div>
       </div>
       <div className="-mx-2 mt-4 flex-1">
         <BlockNoteView editor={editor} theme={EDITOR_THEME} onChange={scheduleSave} />
@@ -131,5 +177,53 @@ function SaveBadge({ state }: { state: SaveState }): JSX.Element | null {
     <span className="shrink-0 font-mono text-[0.7rem] text-faint">
       {state === "saving" ? "Saving…" : "Saved"}
     </span>
+  );
+}
+
+// Per-page agent assistant drawer (SPEC §7.2). Routes the chat through `useAgentChat({ pageId })` so the
+// backend binds the turn to this page's profile; the page reloads on terminal `reply` so any edits the
+// agent committed become visible in the editor. Mirrors RevisionHistory's shell so History and Assistant
+// feel like siblings.
+function PageAssistant({
+  pageId,
+  onClose,
+  onReload,
+}: {
+  pageId: string;
+  onClose: () => void;
+  onReload: () => Promise<void>;
+}): JSX.Element {
+  const chat = useAgentChat({
+    pageId,
+    initialAgent: "page agent",
+    onTurnComplete: () => {
+      void onReload();
+    },
+  });
+
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end">
+      {/* Backdrop — click to dismiss. */}
+      <button
+        type="button"
+        aria-label="Close assistant"
+        onClick={onClose}
+        className="absolute inset-0 bg-black/30"
+      />
+      <aside className="themed relative flex h-full w-96 max-w-full flex-col border-l border-border bg-surface shadow-xl">
+        <header className="flex items-center justify-between border-b border-border px-5 py-4">
+          <h2 className="font-display text-lg font-semibold tracking-tight">Assistant</h2>
+          <button type="button" onClick={onClose} className="text-sm text-faint hover:text-muted">
+            Close
+          </button>
+        </header>
+        <div className="flex items-center gap-2 border-b border-border px-5 py-2 text-xs text-faint">
+          talking to <Tag>{chat.activeAgent}</Tag>
+        </div>
+        <div className="min-h-0 flex-1">
+          <AgentChatPanel chat={chat} placeholder="Ask this page's agent to edit it…" />
+        </div>
+      </aside>
+    </div>
   );
 }

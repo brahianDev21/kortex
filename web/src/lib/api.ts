@@ -77,6 +77,16 @@ export interface PageMeta {
 /** A page plus its nested children — the shape `GET /pages` returns. */
 export type PageNode = PageMeta & { children: PageNode[] };
 
+/** One recorded edit of a page (SPEC §6). `diff` (the reverse patch) is omitted — the UI never needs it. */
+export interface PageRevision {
+  id: string;
+  pageId: string;
+  author: string;
+  agentProfileId: string | null;
+  summary: string | null;
+  createdAt: string;
+}
+
 /** Raised when a subpage is created under an agent-owned parent (SPEC §7). */
 export interface OwnershipQuestion {
   parentAgentProfileId: string;
@@ -139,6 +149,16 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ content }),
     }),
+
+  // --- Revision history (SPEC §6, §13) ---
+  listRevisions: (id: string) =>
+    request<{ revisions: PageRevision[] }>(`/pages/${id}/revisions`).then((r) => r.revisions),
+  // Reconstruct the version `stepsBack` edits before the live head (0 = live).
+  pageVersion: (id: string, stepsBack: number) =>
+    request<{ content: Doc }>(`/pages/${id}/versions/${stepsBack}`).then((r) => r.content),
+  // Undo the most recent edit; a 409 ("nothing to undo") surfaces as an ApiError.
+  undoPage: (id: string) =>
+    request<{ content: Doc }>(`/pages/${id}/undo`, { method: "POST" }).then((r) => r.content),
   resolveOwnership: (id: string, choice: OwnershipChoice) =>
     request<{ page: PageMeta; createdProfileId: string | null }>(`/pages/${id}/ownership`, {
       method: "POST",

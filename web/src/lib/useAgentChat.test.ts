@@ -1,13 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Model-free coverage of the chat reducer's streaming assembly — the deterministic core of the WS wiring.
-import { describe, it, expect } from "vitest";
-import { chatReducer, INITIAL_CHAT, type ChatState, type Action } from "./useAgentChat";
-import type { ServerFrame } from "./agentStream";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { renderHook, act } from "@testing-library/react";
+import { chatReducer, INITIAL_CHAT, useAgentChat, type ChatState, type Action } from "./useAgentChat";
+import type { ClientFrame, ServerFrame } from "./agentStream";
 
 function run(actions: Action[], start: ChatState = INITIAL_CHAT): ChatState {
   return actions.reduce(chatReducer, start);
 }
 const frame = (f: ServerFrame): Action => ({ kind: "frame", frame: f });
+
+// Replace AgentStreamClient with a capture-only fake so the hook can be driven without a real WS.
+// The class is built inside vi.hoisted so vi.mock (hoisted above the imports) can safely reference it.
+const mockClient = vi.hoisted(() => {
+  const sent: ClientFrame[] = [];
+  let onFrameCb: ((f: ServerFrame) => void) | null = null;
+  class FakeAgentStreamClient {
+    constructor(cb: (f: ServerFrame) => void) {
+      onFrameCb = cb;
+    }
+    send(frame: ClientFrame) {
+      sent.push(frame);
+    }
+    interrupt() {}
+    confirm() {}
+    close() {}
+    ensureOpen() {}
+  }
+  return { sent, FakeAgentStreamClient, getOnFrame: () => onFrameCb };
+});
+
+vi.mock("./agentStream", () => ({
+  AgentStreamClient: mockClient.FakeAgentStreamClient,
+}));
+
+const replyFrame = (): ServerFrame => ({
+  type: "reply",
+  sessionId: "s",
+  reply: "done",
+  activeAgent: "master agent",
+  routedTo: null,
+  pendingConfirmations: [],
+  interrupted: false,
+});
 
 describe("chatReducer", () => {
   it("opens a streaming agent bubble on send", () => {
@@ -137,5 +172,53 @@ describe("chatReducer", () => {
 
     const idle = run([frame({ type: "closed", clean: false })]);
     expect(idle.turns).toHaveLength(0);
+  });
+});
+
+describe("useAgentChat (page-scoped)", () => {
+  beforeEach(() => {
+    mockClient.sent.length = 0;
+  });
+
+  it("includes pageId in the user_message frame sent to the stream", () => {
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("hola");
+    });
+    expect(mockClient.sent).toHaveLength(1);
+    expect(mockClient.sent[0]).toMatchObject({
+      type: "user_message",
+      text: "hola",
+      pageId: "p1",
+    });
+  });
+
+  it("invokes onTurnComplete on a terminal reply only when pageId is set", () => {
+    const spy = vi.fn();
+
+    // With pageId — the spy fires once on the terminal reply.
+    {
+      const { result } = renderHook(() => useAgentChat({ pageId: "p1", onTurnComplete: spy }));
+      act(() => {
+        result.current.send("hi");
+        const cb = mockClient.getOnFrame();
+        if (!cb) throw new Error("AgentStreamClient was not constructed");
+        cb(replyFrame());
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+    }
+
+    // Without pageId — the spy does not fire.
+    spy.mockClear();
+    {
+      const { result } = renderHook(() => useAgentChat({ onTurnComplete: spy }));
+      act(() => {
+        result.current.send("hi");
+        const cb = mockClient.getOnFrame();
+        if (!cb) throw new Error("AgentStreamClient was not constructed");
+        cb(replyFrame());
+      });
+      expect(spy).not.toHaveBeenCalled();
+    }
   });
 });

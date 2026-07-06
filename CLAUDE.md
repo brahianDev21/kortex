@@ -74,5 +74,13 @@ web editor + tree + onboarding + revision/trash UI, master agent + tool registry
 - Project skills: **`/features`** (run/dry-run the Gherkin specs, `@milestone0` first) and **`/spike`**
   (the Milestone 0 block-targeting eval).
 - Recommended MCPs: **Context7** (live library docs) — cite it for BlockNote/Prisma/Fastify APIs instead
-  of guessing. Built-in **Claude-in-Chrome** (or Playwright MCP) for driving the editor.
+  of guessing.
+- **Claude-in-Chrome / Playwright is a last resort — it burns tokens.** Its results (screenshots, page
+  reads, DOM dumps) stay in context for the whole session, so every browser call keeps costing tokens long
+  after it ran. Default to cheaper verification: read code, run **Vitest/Cucumber-js**, use **`/features`**
+  or **`/spike`**, or ask the user to check the UI. Use the browser MCP **only** when a task truly needs a
+  live browser (reproducing a render/interaction bug in the running editor, or a visual check the user
+  explicitly asks for) — not for routine work. When you must: load all tools in **one** ToolSearch call, do
+  the minimum interactions, prefer targeted `find`/console reads over full-page reads/screenshots, don't
+  call `tabs_context_mcp` reflexively at session start, and **`/compact` afterward** to flush results.
 - Open name question: "Kortex" is a working title (§15).

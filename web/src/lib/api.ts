@@ -94,6 +94,30 @@ export interface OwnershipQuestion {
 
 export type OwnershipChoice = "parent" | "new";
 
+/** One day's aggregated token/cost totals, ordered ascending by date. */
+export interface UsageByDay {
+  date: string;
+  tokensIn: number;
+  tokensOut: number;
+  costUsd: number;
+}
+
+/** One row per model, ordered descending by `costUsd`. */
+export interface UsageByModel {
+  model: string;
+  tokensIn: number;
+  tokensOut: number;
+  costUsd: number;
+  turns: number;
+}
+
+/** Shape returned by `GET /usage` — powers the Phase 1.5 dashboard (SPEC §6, §8). */
+export interface UsageSummary {
+  totals: { tokensIn: number; tokensOut: number; costUsd: number; turns: number };
+  byDay: UsageByDay[];
+  byModel: UsageByModel[];
+}
+
 export const api = {
   status: () => request<OnboardingStatus>("/onboarding/status"),
   palettes: () => request<{ palettes: Palette[] }>("/onboarding/palettes").then((r) => r.palettes),
@@ -112,6 +136,14 @@ export const api = {
     request<ChatReply>("/chat", {
       method: "POST",
       body: JSON.stringify({ text, sessionId }),
+    }),
+
+  // --- Dashboard (SPEC §8) ---
+  usage: () => request<UsageSummary>("/usage"),
+  setDefaultModel: (defaultModel: string) =>
+    request<OnboardingStatus>("/workspace", {
+      method: "PATCH",
+      body: JSON.stringify({ defaultModel }),
     }),
 
   // --- Pages (SPEC §6, §8.3) ---

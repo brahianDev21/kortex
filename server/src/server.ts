@@ -34,6 +34,7 @@ import type { ModelProvider } from "./gateway/types.js";
 import { AgentOrchestrator, type OrchestratorEvent } from "./agent/orchestrator.js";
 import { activeAgentLabel } from "./agent/agentConfig.js";
 import { resolveConfirmation } from "./agent/confirmationService.js";
+import { summarizeUsage } from "./usageRepo.js";
 
 export interface BuildOptions {
   /** The stored access-token hash, or null before onboarding generates one. */
@@ -299,6 +300,9 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     await completeOnboarding();
     return { onboarded: true };
   });
+
+  // Spend / usage aggregation powering the Phase 1.5 dashboard (SPEC §6, §5.1).
+  app.get("/usage", async () => summarizeUsage());
 
   // Secrets API — never returns plaintext keys, only masked values (SPEC §11.1/§11.2).
   app.get("/secrets", async () => ({ secrets: await listSecretsMasked(opts.masterKey) }));

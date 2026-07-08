@@ -288,6 +288,17 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     return getOnboardingStatus(opts.masterKey);
   });
 
+  // Rotate the OpenRouter API key post-onboarding (dashboard). Same encrypted-at-rest path as
+  // onboarding, but only swaps the key — the default model stays as configured.
+  app.put("/model-key", async (req, reply) => {
+    const { apiKey } = (req.body ?? {}) as { apiKey?: unknown };
+    if (typeof apiKey !== "string" || !apiKey.trim()) {
+      return reply.code(400).send({ error: "apiKey is required" });
+    }
+    await storeSecret(OPENROUTER_SECRET, apiKey, opts.masterKey);
+    return getOnboardingStatus(opts.masterKey);
+  });
+
   // Finish onboarding — only once palette + model + key are all in place.
   app.post("/onboarding/complete", async (_req, reply) => {
     const status = await getOnboardingStatus(opts.masterKey);
@@ -301,8 +312,22 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     return { onboarded: true };
   });
 
-  // Spend / usage aggregation powering the Phase 1.5 dashboard (SPEC §6, §5.1).
-  app.get("/usage", async () => summarizeUsage());
+  // Spend / usage aggregation powering the Phase 1.5 dashboard (SPEC §6, §5.1). A `range` query
+  // param narrows the window: "7d" / "30d" / "all" (default). Anything else is a 400.
+  app.get("/usage", async (req, reply) => {
+    const range = (req.query as { range?: string }).range;
+    let since: Date | undefined;
+    if (range === undefined || range === "all") {
+      since = undefined;
+    } else if (range === "7d") {
+      since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    } else if (range === "30d") {
+      since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    } else {
+      return reply.code(400).send({ error: "invalid range" });
+    }
+    return summarizeUsage(since ? { since } : undefined);
+  });
 
   // Secrets API — never returns plaintext keys, only masked values (SPEC §11.1/§11.2).
   app.get("/secrets", async () => ({ secrets: await listSecretsMasked(opts.masterKey) }));

@@ -19,12 +19,18 @@ const usage: UsageSummary = {
     { model: "anthropic/claude-sonnet-5", tokensIn: 900, tokensOut: 540, costUsd: 0.3, turns: 4 },
     { model: "openai/gpt-4o", tokensIn: 330, tokensOut: 200, costUsd: 0.12, turns: 2 },
   ],
+  byAgent: [
+    { agentProfileId: "p1", label: "Finance", tokensIn: 900, tokensOut: 540, costUsd: 0.3, turns: 4 },
+    { agentProfileId: "master", label: "master agent", tokensIn: 300, tokensOut: 180, costUsd: 0.1, turns: 2 },
+  ],
 };
 
 const setDefaultModel = vi.fn();
+const setModelKey = vi.fn();
 vi.mock("../lib/queries", () => ({
   useUsage: vi.fn(),
   useSetDefaultModel: vi.fn(),
+  useSetModelKey: vi.fn(),
 }));
 
 vi.mock("../lib/api", () => ({
@@ -33,7 +39,7 @@ vi.mock("../lib/api", () => ({
   },
 }));
 
-import { useUsage, useSetDefaultModel } from "../lib/queries";
+import { useUsage, useSetDefaultModel, useSetModelKey } from "../lib/queries";
 import { api } from "../lib/api";
 import { Dashboard } from "./Dashboard";
 
@@ -56,6 +62,12 @@ beforeEach(() => {
     isError: false,
     error: null,
   } as unknown as ReturnType<typeof useSetDefaultModel>);
+  vi.mocked(useSetModelKey).mockReturnValue({
+    mutate: setModelKey,
+    isPending: false,
+    isError: false,
+    error: null,
+  } as unknown as ReturnType<typeof useSetModelKey>);
 });
 
 function renderDashboard() {
@@ -79,8 +91,9 @@ describe("Dashboard", () => {
 
     // Per-model rows render in cost-descending order. (The model id also appears in the
     // model-control help text, so the list rows are matched by their "N turns" suffix.)
-    expect(screen.getByText(/4 turns/)).toBeInTheDocument();
-    expect(screen.getByText(/2 turns/)).toBeInTheDocument();
+    // Both the model breakdown and the agent breakdown render, so the same turn counts can appear twice.
+    expect(screen.getAllByText(/4 turns/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/2 turns/).length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText("anthropic/claude-sonnet-5").length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText("openai/gpt-4o").length).toBeGreaterThanOrEqual(1);
 
@@ -91,18 +104,21 @@ describe("Dashboard", () => {
 
   it("shows the current model and writes back through the mutation on Save", async () => {
     renderDashboard();
-    // The current default model is seeded into the input.
-    const input = await screen.findByDisplayValue("anthropic/claude-sonnet-5");
-    await userEvent.clear(input);
-    await userEvent.type(input, "openai/gpt-4o-mini");
-    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    // The current default model is seeded into the model-control input (the non-password one).
+    const modelInput = await screen.findByDisplayValue("anthropic/claude-sonnet-5");
+    await userEvent.clear(modelInput);
+    await userEvent.type(modelInput, "openai/gpt-4o-mini");
+    // Scope the Save click to the model card so we don't hit the key card's button.
+    const modelCard = modelInput.closest("div.themed")!;
+    const saveButton = modelCard.querySelector("button")!;
+    await userEvent.click(saveButton);
 
     await waitFor(() => expect(setDefaultModel).toHaveBeenCalledWith("openai/gpt-4o-mini"));
   });
 
   it("renders an empty state when there is no usage yet", () => {
     vi.mocked(useUsage).mockReturnValue({
-      data: { totals: { tokensIn: 0, tokensOut: 0, costUsd: 0, turns: 0 }, byDay: [], byModel: [] },
+      data: { totals: { tokensIn: 0, tokensOut: 0, costUsd: 0, turns: 0 }, byDay: [], byModel: [], byAgent: [] },
       isLoading: false,
       isError: false,
     } as unknown as ReturnType<typeof useUsage>);
@@ -114,5 +130,54 @@ describe("Dashboard", () => {
     // Chart and breakdown have empty states.
     expect(screen.getByText(/Nothing to plot yet/)).toBeInTheDocument();
     expect(screen.getByText(/No model usage yet/)).toBeInTheDocument();
+    expect(screen.getByText(/No agent usage yet/)).toBeInTheDocument();
+  });
+
+  it("renders the per-agent breakdown with labels in cost order", () => {
+    renderDashboard();
+
+    // Both labels render (the component is order-preserving; fixture is in cost-descending order).
+    expect(screen.getByText("Finance")).toBeInTheDocument();
+    expect(screen.getByText("master agent")).toBeInTheDocument();
+
+    // No empty-state copy when there is data.
+    expect(screen.queryByText(/No agent usage yet/)).not.toBeInTheDocument();
+  });
+
+  it("submits the new API key through the mutation on Save", async () => {
+    const { container } = renderDashboard();
+
+    // The key field is the only password input on the page.
+    const keyInput = container.querySelector('input[type="password"]') as HTMLInputElement;
+    expect(keyInput).toBeInTheDocument();
+
+    await userEvent.type(keyInput, "sk-or-v1-fresh-key");
+    // The Save button for the key card is the one inside the same card container.
+    const keyCard = keyInput.closest("div.themed")!;
+    const saveButton = keyCard.querySelector("button")!;
+    await userEvent.click(saveButton);
+
+    // The mutation is called with the trimmed key, wrapped in the mutate options object so the
+    // component can clear the field on success.
+    await waitFor(() => expect(setModelKey).toHaveBeenCalledTimes(1));
+    const [arg, opts] = setModelKey.mock.calls[0]!;
+    expect(arg).toBe("sk-or-v1-fresh-key");
+    expect(typeof opts).toBe("object");
+  });
+
+  it("re-fetches usage with the chosen range when a range button is clicked", async () => {
+    renderDashboard();
+
+    // Initial render — default range is "all".
+    expect(vi.mocked(useUsage)).toHaveBeenCalledWith("all");
+
+    // Click the "7d" segmented control button.
+    const sevenD = screen.getByRole("button", { name: "7d" });
+    expect(sevenD).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(sevenD);
+    expect(sevenD).toHaveAttribute("aria-pressed", "true");
+
+    // useUsage is re-rendered with the new range; the new call shows up after the click.
+    await waitFor(() => expect(vi.mocked(useUsage)).toHaveBeenCalledWith("7d"));
   });
 });

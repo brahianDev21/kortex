@@ -576,6 +576,95 @@ describe("Onboarding routes (SPEC §8.1, §9)", () => {
   });
 });
 
+describe("Model-key rotation (PUT /model-key)", () => {
+  const KEY = randomBytes(32);
+
+  async function buildKeyApp() {
+    const kapp = await buildServer({ tokenHash: hashToken(VALID), masterKey: KEY });
+    await kapp.ready();
+    return kapp;
+  }
+
+  beforeEach(async () => {
+    await prisma.secret.deleteMany();
+    await prisma.workspace.deleteMany();
+  });
+
+  it("stores a new key and reports hasModelKey=true, never echoing plaintext", async () => {
+    const kapp = await buildKeyApp();
+    const res = await kapp.inject({
+      method: "PUT",
+      url: "/model-key",
+      headers: auth(VALID),
+      payload: { apiKey: "sk-or-ROTATED" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().hasModelKey).toBe(true);
+    // plaintext key must never appear in the response body
+    expect(res.payload).not.toContain("sk-or-ROTATED");
+    await kapp.close();
+  });
+
+  it("rejects a missing or empty apiKey with 400", async () => {
+    const kapp = await buildKeyApp();
+
+    const missing = await kapp.inject({
+      method: "PUT",
+      url: "/model-key",
+      headers: auth(VALID),
+      payload: {},
+    });
+    expect(missing.statusCode).toBe(400);
+
+    const empty = await kapp.inject({
+      method: "PUT",
+      url: "/model-key",
+      headers: auth(VALID),
+      payload: { apiKey: "   " },
+    });
+    expect(empty.statusCode).toBe(400);
+
+    await kapp.close();
+  });
+});
+
+describe("Usage route (SPEC §6, §8) — date range filter", () => {
+  beforeEach(async () => {
+    await prisma.usageRecord.deleteMany();
+  });
+
+  it("GET /usage?range=7d returns 200 with a usage summary", async () => {
+    // Seed one row so the response is non-empty and proves the route hit the repo.
+    await prisma.usageRecord.create({
+      data: {
+        model: "anthropic/claude-sonnet-5",
+        tokensIn: 10,
+        tokensOut: 5,
+        costUsd: 0.0001,
+        createdAt: new Date(),
+      },
+    });
+    const res = await app.inject({
+      method: "GET",
+      url: "/usage?range=7d",
+      headers: auth(VALID),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toHaveProperty("totals");
+    expect(res.json()).toHaveProperty("byDay");
+  });
+
+  it("GET /usage?range=bogus returns 400 with an invalid range error", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: "/usage?range=bogus",
+      headers: auth(VALID),
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({ error: "invalid range" });
+  });
+});
+
 describe("Revision + trash routes (SPEC §6, §8.3)", () => {
   const v0 = [{ id: "b1", type: "paragraph", text: "v0" }];
   const v1 = [{ id: "b1", type: "paragraph", text: "v1" }];

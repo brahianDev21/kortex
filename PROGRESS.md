@@ -26,7 +26,7 @@ _Last updated: 2026-07-03_ · **9 features done + web shell/editor/tree** — Mi
 ## Later phases
 | Status | Area | Notes |
 |---|---|---|
-| ⬜ | Phase 1.5 — Dashboard | Connect key, choose model, usage/spend charts. |
+| ✅ | Phase 1.5 — Dashboard | **Done.** `GET /usage` + `summarizeUsage` (totals · byDay · byModel · **byAgent**, all range-filterable via `?range=7d\|30d\|all`); Dashboard screen with model control, **OpenRouter key rotation** (`PUT /model-key`), totals cards, inline-SVG spend chart, per-model + **per-agent** breakdowns, and a 7d/30d/All range selector. Acceptance spec `features/dashboard.feature` (`@phase1_5`) bound to the Cucumber harness. |
 | ⬜ | Phase 2 | Per-page agent profiles, Notion import, structured tables/DBs. |
 | ⬜ | Phase 3 | Voice (STT/TTS), Android via Capacitor. |
 | ⬜ | Phase 4 | Offline/CRDT sync, direct providers/Ollama, proactive agents. |
@@ -37,4 +37,4 @@ _Last updated: 2026-07-03_ · **9 features done + web shell/editor/tree** — Mi
 | ✅ | Backend toolchain | `server/` — TypeScript + Vitest (strict). |
 | ✅ | Prisma + SQLite | Schema (Workspace, Secret, UsageRecord, Page, PageRevision, AgentProfile, ChatSession, Message, PendingAction), committed migrations, singleton client. More entities land with their slices. |
 | ✅ | Fastify + WebSocket | `buildServer()` with global auth guard + guarded stub routes; `injectWS`-tested handshake. |
-| ⬜ | Cucumber-js runner | Bind `.feature` scenarios (Vitest-first for now). |
+| 🟡 | Cucumber-js runner | Bound: `authentication`, `agent-block-editing`, `dashboard` (25 scenarios, 24 passed + 1 UI-only pending). Remaining `.feature`s Vitest-first for now. |

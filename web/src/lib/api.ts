@@ -111,12 +111,26 @@ export interface UsageByModel {
   turns: number;
 }
 
+/** One row per agent profile, ordered descending by `costUsd`. */
+export interface UsageByAgent {
+  agentProfileId: string;
+  label: string;
+  tokensIn: number;
+  tokensOut: number;
+  costUsd: number;
+  turns: number;
+}
+
 /** Shape returned by `GET /usage` — powers the Phase 1.5 dashboard (SPEC §6, §8). */
 export interface UsageSummary {
   totals: { tokensIn: number; tokensOut: number; costUsd: number; turns: number };
   byDay: UsageByDay[];
   byModel: UsageByModel[];
+  byAgent: UsageByAgent[];
 }
+
+/** Date-range filter for the usage view; "all" omits the query param. */
+export type UsageRange = "7d" | "30d" | "all";
 
 export const api = {
   status: () => request<OnboardingStatus>("/onboarding/status"),
@@ -139,12 +153,15 @@ export const api = {
     }),
 
   // --- Dashboard (SPEC §8) ---
-  usage: () => request<UsageSummary>("/usage"),
+  usage: (range?: UsageRange) =>
+    request<UsageSummary>(range && range !== "all" ? `/usage?range=${range}` : "/usage"),
   setDefaultModel: (defaultModel: string) =>
     request<OnboardingStatus>("/workspace", {
       method: "PATCH",
       body: JSON.stringify({ defaultModel }),
     }),
+  setModelKey: (apiKey: string) =>
+    request<OnboardingStatus>("/model-key", { method: "PUT", body: JSON.stringify({ apiKey }) }),
 
   // --- Pages (SPEC §6, §8.3) ---
   tree: () => request<{ pages: PageNode[] }>("/pages").then((r) => r.pages),

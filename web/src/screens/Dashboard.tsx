@@ -5,21 +5,34 @@
 // `PATCH /workspace`.
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api, ApiError, type UsageByDay, type UsageByModel } from "../lib/api";
-import { useSetDefaultModel, useUsage } from "../lib/queries";
+import {
+  api,
+  ApiError,
+  type UsageByAgent,
+  type UsageByDay,
+  type UsageByModel,
+  type UsageRange,
+} from "../lib/api";
+import { useSetDefaultModel, useSetModelKey, useUsage } from "../lib/queries";
 import { Button, Spinner, Tag, TextInput } from "../ui";
 
 export function Dashboard(): JSX.Element {
   const statusQ = useQuery({ queryKey: ["status"], queryFn: api.status });
-  const usageQ = useUsage();
+  const [range, setRange] = useState<UsageRange>("all");
+  const usageQ = useUsage(range);
   const setModel = useSetDefaultModel();
 
   return (
     <div className="mx-auto max-w-3xl px-6 py-8">
-      <h1 className="font-display text-2xl font-semibold tracking-tight">Dashboard</h1>
-      <p className="mt-2 text-sm text-muted">Your model, your spend, your turn count.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight">Dashboard</h1>
+          <p className="mt-2 text-sm text-muted">Your model, your spend, your turn count.</p>
+        </div>
+        <RangeControl range={range} onChange={setRange} />
+      </div>
 
-      <section className="mt-6">
+      <section className="mt-6 space-y-3">
         <ModelControl
           model={statusQ.data?.defaultModel ?? null}
           hasKey={statusQ.data?.hasModelKey ?? false}
@@ -27,6 +40,7 @@ export function Dashboard(): JSX.Element {
           error={setModel.isError ? (setModel.error as ApiError).message : null}
           onSave={(m) => setModel.mutate(m)}
         />
+        <KeyControl hasKey={statusQ.data?.hasModelKey ?? false} />
       </section>
 
       <section className="mt-8">
@@ -69,6 +83,64 @@ export function Dashboard(): JSX.Element {
           )}
         </div>
       </section>
+
+      <section className="mt-8">
+        <h2 className="font-mono text-xs uppercase tracking-widest text-faint">By agent</h2>
+        <div className="mt-3">
+          {usageQ.isLoading ? (
+            <Spinner label="Loading…" />
+          ) : !usageQ.data || usageQ.data.byAgent.length === 0 ? (
+            <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-faint">
+              No agent usage yet.
+            </p>
+          ) : (
+            <AgentBreakdown rows={usageQ.data.byAgent} maxCost={Math.max(0, ...usageQ.data.byAgent.map((r) => r.costUsd))} />
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+// --- Range control --------------------------------------------------------
+
+const RANGE_OPTIONS: { value: UsageRange; label: string }[] = [
+  { value: "7d", label: "7d" },
+  { value: "30d", label: "30d" },
+  { value: "all", label: "All" },
+];
+
+function RangeControl({
+  range,
+  onChange,
+}: {
+  range: UsageRange;
+  onChange: (r: UsageRange) => void;
+}): JSX.Element {
+  return (
+    <div
+      role="group"
+      aria-label="Usage date range"
+      className="inline-flex rounded-lg border border-border p-0.5"
+    >
+      {RANGE_OPTIONS.map((o) => {
+        const active = o.value === range;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onChange(o.value)}
+            className={
+              active
+                ? "rounded px-2.5 py-1 text-xs bg-surface-2 text-text"
+                : "rounded px-2.5 py-1 text-xs text-muted hover:text-text"
+            }
+          >
+            {o.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -139,6 +211,63 @@ function ModelControl({
       {error && (
         <p className="mt-2 text-xs text-accent" role="alert">
           {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// --- Key control ----------------------------------------------------------
+
+function KeyControl({ hasKey }: { hasKey: boolean }): JSX.Element {
+  const setKey = useSetModelKey();
+  const [draft, setDraft] = useState("");
+  const trimmed = draft.trim();
+  const canSave = !setKey.isPending && trimmed.length > 0;
+
+  return (
+    <div className="themed rounded-lg border border-border bg-surface p-4">
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-xs uppercase tracking-widest text-faint">OpenRouter key</span>
+        {hasKey ? <Tag>key connected</Tag> : <Tag>no key</Tag>}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <TextInput
+          type="password"
+          mono
+          spellCheck={false}
+          autoComplete="off"
+          value={draft}
+          placeholder="sk-or-…"
+          onChange={(e) => setDraft(e.target.value)}
+          className="max-w-sm flex-1"
+        />
+        <Button
+          onClick={() =>
+            setKey.mutate(trimmed, {
+              onSuccess: () => setDraft(""),
+            })
+          }
+          disabled={!canSave}
+        >
+          {setKey.isPending ? "Saving…" : "Save"}
+        </Button>
+        {draft.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setDraft("")}
+            className="text-xs text-faint hover:text-muted"
+          >
+            Cancel
+          </button>
+        )}
+      </div>
+      <p className="mt-2 text-xs text-faint">
+        Paste a new key to rotate the existing one. Stored encrypted with AES-256-GCM and never echoed.
+      </p>
+      {setKey.isError && (
+        <p className="mt-2 text-xs text-accent" role="alert">
+          {(setKey.error as ApiError).message}
         </p>
       )}
     </div>
@@ -274,6 +403,34 @@ function ModelBreakdown({ rows, maxCost }: { rows: UsageByModel[]; maxCost: numb
           <li key={r.model} className="px-4 py-3">
             <div className="flex items-center justify-between gap-3">
               <span className="truncate font-mono text-sm text-text">{r.model}</span>
+              <span className="shrink-0 font-mono text-xs tabular-nums text-muted">
+                {formatUsd(r.costUsd)} · {r.turns} turn{r.turns === 1 ? "" : "s"}
+              </span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+              <div className="h-full rounded-full bg-accent" style={{ width: `${pct}%` }} />
+            </div>
+            <div className="mt-1.5 font-mono text-[0.7rem] text-faint">
+              in {formatInt(r.tokensIn)} · out {formatInt(r.tokensOut)}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+// --- Per-agent breakdown --------------------------------------------------
+
+function AgentBreakdown({ rows, maxCost }: { rows: UsageByAgent[]; maxCost: number }): JSX.Element {
+  return (
+    <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface">
+      {rows.map((r) => {
+        const pct = maxCost > 0 ? (r.costUsd / maxCost) * 100 : 0;
+        return (
+          <li key={r.agentProfileId} className="px-4 py-3">
+            <div className="flex items-center justify-between gap-3">
+              <span className="truncate font-mono text-sm text-text">{r.label}</span>
               <span className="shrink-0 font-mono text-xs tabular-nums text-muted">
                 {formatUsd(r.costUsd)} · {r.turns} turn{r.turns === 1 ? "" : "s"}
               </span>

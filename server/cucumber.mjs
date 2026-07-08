@@ -3,7 +3,11 @@
 // remaining Gherkin specs in /features are intentionally omitted until their bindings land, so the
 // runner does not report them as "undefined".
 export default {
-  paths: ["../features/authentication.feature", "../features/agent-block-editing.feature"],
+  paths: [
+    "../features/authentication.feature",
+    "../features/agent-block-editing.feature",
+    "../features/dashboard.feature",
+  ],
   import: ["features/steps/**/*.ts"],
   // tsx is needed so Cucumber can load our TypeScript step modules directly under ESM. Cucumber-js
   // v11 calls the loader via require() internally — leaving the loader out of the launcher avoids

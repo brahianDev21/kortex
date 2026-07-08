@@ -9,6 +9,10 @@ import {
   updateBlock,
   deleteBlock,
   moveBlock,
+  buildTableBlock,
+  addRow,
+  addColumn,
+  updateCell,
 } from "./document.js";
 import type { Doc } from "./types.js";
 
@@ -98,5 +102,111 @@ describe("deleteBlock", () => {
     const after = deleteBlock(fixture(), "b_05");
     expect(findBlock(after, "b_05")).toBeNull();
     expect(() => deleteBlock(fixture(), "b_99")).toThrow(/b_99/);
+  });
+});
+
+// --- Structured tables (SPEC §7.1 — Phase 2) -------------------------------
+
+describe("structured tables (SPEC §7.1)", () => {
+  const tableDoc = (): Doc => [
+    { id: "h", type: "h2", text: "Budget" },
+    {
+      id: "t",
+      type: "table",
+      props: {
+        columns: [
+          { id: "c1", name: "Category" },
+          { id: "c2", name: "Planned" },
+        ],
+        rows: [{ id: "r1", cells: { c1: "Rent", c2: "1000" } }],
+      },
+      text: "table 1×2 (Category, Planned)",
+    },
+    { id: "p", type: "paragraph", text: "note" },
+  ];
+
+  it("summarizes a table as `table R×C (col1, col2, ...)` in the outline", () => {
+    const outline = buildOutline(tableDoc());
+    const t = outline.find((o) => o.id === "t");
+    expect(t?.summary).toBe("table 1×2 (Category, Planned)");
+    // Outline must not dump the grid — the agent only sees headers + shape here.
+    expect(t?.summary).not.toContain("Rent");
+  });
+
+  it("read_block returns the full table block (props + cells) for the discover-before-edit zoom-in", () => {
+    const block = readBlock(tableDoc(), "t");
+    expect(block?.type).toBe("table");
+    const props = block?.props as { columns: { id: string; name: string }[]; rows: { cells: Record<string, string> }[] };
+    expect(props.columns.map((c) => c.name)).toEqual(["Category", "Planned"]);
+    expect(props.rows[0]!.cells.c1).toBe("Rent");
+  });
+
+  it("buildTableBlock creates a typed table block whose text tracks rows × columns", () => {
+    const block = buildTableBlock("new", {
+      columns: [{ id: "a", name: "A" }, { id: "b", name: "B" }],
+      rows: [{ id: "r1", cells: { a: "1", b: "2" } }],
+    });
+    expect(block).toMatchObject({ id: "new", type: "table", text: "table 1×2" });
+  });
+
+  it("addRow appends a row, filtering cells to known columns only", () => {
+    const after = addRow(tableDoc(), "t", {
+      rowId: "r2",
+      cells: { c1: "Food", c2: "300", c_unknown: "ignored" },
+    });
+    const t = findBlock(after, "t");
+    const props = t?.props as { rows: { id: string; cells: Record<string, string> }[] };
+    expect(props.rows).toHaveLength(2);
+    expect(props.rows[1]).toEqual({ id: "r2", cells: { c1: "Food", c2: "300" } });
+    expect((props.rows[1] as unknown as { cells: Record<string, string> }).cells).not.toHaveProperty("c_unknown");
+    // Outline text reflects new size.
+    expect(t?.text).toBe("table 2×2 (Category, Planned)");
+  });
+
+  it("addRow throws when the target is missing or not a table", () => {
+    expect(() => addRow(tableDoc(), "missing", { rowId: "r", cells: {} })).toThrow(/missing/);
+    expect(() => addRow(tableDoc(), "h", { rowId: "r", cells: {} })).toThrow(/not a table/);
+  });
+
+  it("addColumn appends a column and seeds existing rows with empty cells", () => {
+    const after = addColumn(tableDoc(), "t", { columnId: "c3", name: "Actual" });
+    const t = findBlock(after, "t");
+    const props = t?.props as {
+      columns: { id: string; name: string }[];
+      rows: { cells: Record<string, string> }[];
+    };
+    expect(props.columns.map((c) => c.name)).toEqual(["Category", "Planned", "Actual"]);
+    expect(props.rows[0]!.cells).toEqual({ c1: "Rent", c2: "1000", c3: "" });
+  });
+
+  it("addColumn rejects a duplicate column id", () => {
+    expect(() => addColumn(tableDoc(), "t", { columnId: "c1", name: "x" })).toThrow(/already exists/);
+  });
+
+  it("updateCell writes to exactly the targeted (rowId, columnId) cell", () => {
+    const after = updateCell(tableDoc(), {
+      tableId: "t",
+      rowId: "r1",
+      columnId: "c2",
+      value: "1500",
+    });
+    const props = (findBlock(after, "t")?.props as { rows: { cells: Record<string, string> }[] });
+    expect(props.rows[0]!.cells.c2).toBe("1500");
+    expect(props.rows[0]!.cells.c1).toBe("Rent");
+  });
+
+  it("updateCell throws on unknown row / column / table ids", () => {
+    expect(() => updateCell(tableDoc(), { tableId: "t", rowId: "missing", columnId: "c1", value: "x" })).toThrow(/row "missing"/);
+    expect(() => updateCell(tableDoc(), { tableId: "t", rowId: "r1", columnId: "missing", value: "x" })).toThrow(/column "missing"/);
+    expect(() => updateCell(tableDoc(), { tableId: "missing", rowId: "r1", columnId: "c1", value: "x" })).toThrow(/table "missing"/);
+  });
+
+  it("helpers do not mutate the input document", () => {
+    const before = tableDoc();
+    const snapshot = JSON.stringify(before);
+    addRow(before, "t", { rowId: "r2", cells: { c1: "x", c2: "y" } });
+    addColumn(before, "t", { columnId: "c3", name: "Actual" });
+    updateCell(before, { tableId: "t", rowId: "r1", columnId: "c1", value: "changed" });
+    expect(JSON.stringify(before)).toBe(snapshot);
   });
 });

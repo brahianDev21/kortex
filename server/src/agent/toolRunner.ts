@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Adapter between the ModelGateway tool loop and the EditController (SPEC §7.1/§7.2). It exposes the
-// Milestone-0 tools (`read_block`, `apply_edits`) and routes tool calls to the controller. Guardrail
-// and validation failures are returned as an error string (not thrown) so the model can read the
-// blocker and recover — making discover-before-edit a rule the model cannot skip.
+// Milestone-0 tools (`read_block`, `apply_edits`) plus the Phase-2 structured-table tools
+// (`create_table`, `add_row`, `add_column`, `update_cell`) — each of which composes into a single
+// `apply_edits` BlockOp. Guardrail and validation failures are returned as an error string (not thrown)
+// so the model can read the blocker and recover — making discover-before-edit a rule the model cannot skip.
 import { EditController, BatchRejected } from "./editController.js";
 import type { ToolCall, ToolDef } from "../gateway/types.js";
-import type { BlockOp } from "../doc/types.js";
+import type { BlockOp, TableProps } from "../doc/types.js";
 
 export const editingTools: ToolDef[] = [
   {
@@ -24,7 +25,7 @@ export const editingTools: ToolDef[] = [
     name: "apply_edits",
     description:
       "Apply a batch of ID-anchored block operations transactionally (all-or-nothing). Ops: " +
-      "insert_block, update_block, delete_block, move_block.",
+      "insert_block, update_block, delete_block, move_block, create_table, add_row, add_column, update_cell.",
     parameters: {
       type: "object",
       properties: {
@@ -32,6 +33,88 @@ export const editingTools: ToolDef[] = [
         summary: { type: "string", description: "One-line summary of the change." },
       },
       required: ["ops"],
+    },
+  },
+  {
+    name: "create_table",
+    description:
+      "Create a structured table (SPEC §7.1). Anchors it relative to an existing block; the table block " +
+      "has no prior read requirement (it is brand new), but the anchor must exist. Returns the new table " +
+      "id. Use `add_row` / `add_column` after a `read_block` to grow it.",
+    parameters: {
+      type: "object",
+      properties: {
+        blockId: { type: "string", description: "Stable id for the new table block." },
+        anchorId: { type: "string", description: "Existing block id to anchor the new table next to." },
+        position: { type: "string", enum: ["before", "after"], description: "Place relative to anchor." },
+        columns: {
+          type: "array",
+          description: "Column definitions as { id, name } objects.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              name: { type: "string" },
+            },
+            required: ["id", "name"],
+          },
+        },
+        rows: {
+          type: "array",
+          description: "Optional initial rows as { id, cells } objects.",
+          items: { type: "object" },
+        },
+        summary: { type: "string", description: "One-line summary of the change." },
+      },
+      required: ["blockId", "anchorId", "position", "columns"],
+    },
+  },
+  {
+    name: "add_row",
+    description:
+      "Append a row to an existing table. The table must have been `read_block`-ed this turn " +
+      "(discover-before-edit). Cells are keyed by column id; unknown columns are ignored.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "The table block id." },
+        cells: {
+          type: "object",
+          description: "Cells keyed by column id (e.g. { colA: 'value' }).",
+          additionalProperties: { type: "string" },
+        },
+      },
+      required: ["id", "cells"],
+    },
+  },
+  {
+    name: "add_column",
+    description:
+      "Append a column to an existing table. The table must have been `read_block`-ed this turn. " +
+      "Existing rows get an empty cell for the new column.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "The table block id." },
+        name: { type: "string", description: "Human-readable column name." },
+      },
+      required: ["id", "name"],
+    },
+  },
+  {
+    name: "update_cell",
+    description:
+      "Update a single cell by tableId + rowId + columnId. The table must have been `read_block`-ed " +
+      "this turn. Use `read_block` first to discover row and column ids.",
+    parameters: {
+      type: "object",
+      properties: {
+        tableId: { type: "string", description: "The table block id." },
+        rowId: { type: "string", description: "The row id (from `read_block`)." },
+        columnId: { type: "string", description: "The column id (from `read_block`)." },
+        value: { type: "string", description: "The new cell value." },
+      },
+      required: ["tableId", "rowId", "columnId", "value"],
     },
   },
 ];
@@ -51,6 +134,43 @@ export function makeToolRunner(
           const ops = call.arguments.ops as BlockOp[];
           const summary = call.arguments.summary as string | undefined;
           await ctrl.applyBatch(pageId, ops, { summary });
+          return "ok";
+        }
+        case "create_table": {
+          const blockId = String(call.arguments.blockId);
+          const anchorId = String(call.arguments.anchorId);
+          const position = String(call.arguments.position) as "before" | "after";
+          const columns = call.arguments.columns as TableProps["columns"];
+          const rows = (call.arguments.rows as TableProps["rows"] | undefined) ?? [];
+          const summary = call.arguments.summary as string | undefined;
+          const op: BlockOp = {
+            kind: "create_table",
+            blockId,
+            anchorId,
+            position,
+            props: { columns, rows },
+          };
+          await ctrl.applyBatch(pageId, [op], { summary });
+          return JSON.stringify({ tableId: blockId });
+        }
+        case "add_row": {
+          const id = String(call.arguments.id);
+          const cells = call.arguments.cells as Record<string, string>;
+          await ctrl.applyBatch(pageId, [{ kind: "add_row", id, cells }]);
+          return "ok";
+        }
+        case "add_column": {
+          const id = String(call.arguments.id);
+          const name = String(call.arguments.name);
+          await ctrl.applyBatch(pageId, [{ kind: "add_column", id, name }]);
+          return "ok";
+        }
+        case "update_cell": {
+          const tableId = String(call.arguments.tableId);
+          const rowId = String(call.arguments.rowId);
+          const columnId = String(call.arguments.columnId);
+          const value = String(call.arguments.value);
+          await ctrl.applyBatch(pageId, [{ kind: "update_cell", tableId, rowId, columnId, value }]);
           return "ok";
         }
         default:

@@ -39,13 +39,31 @@ model Secret {
 /// An agent profile — the owning agent for a page/section (SPEC §7 subpage rule, §11.2). `allowedTools`
 /// is a JSON array of tool names, kept least-privilege and enforced at call time. `agentProfileId` on
 /// Page references this by id as a SOFT reference (no FK): the master agent has no row, and several
-/// slices treat the column as a plain string.
+/// slices treat the column as a plain string. `systemPrompt` is a legacy column kept for backward
+/// compatibility — current builds compose the system prompt from `role`/`rules`/`skills`/`context`
+/// instead (SPEC §8.4, Phase 2 Slice A).
 model AgentProfile {
   id           String   @id @default(cuid())
   name         String
+  /// Legacy free-form system prompt. Kept on disk for backward compatibility but no longer composed
+  /// into the agent config by `buildPageAgentConfig`.
   systemPrompt String?
   allowedTools String   @default("[]")
   model        String?
+  /// One-line role label for the agent (e.g. "Finance tracker"). Composed into the system prompt.
+  role         String?
+  /// Hard rules the agent must follow. Composed into the system prompt.
+  rules        String?
+  /// JSON array of skill names (skill registry lookup lands in a later slice). Kept least-privilege
+  /// like `allowedTools` — only the listed skills are advertised to the model.
+  skills       String   @default("[]")
+  /// Free-form context block composed into the system prompt after the rules.
+  context      String?
+  /// Per-profile sampling temperature override. Null = use the gateway default.
+  temperature  Float?
+  /// True only for the workspace's master sentinel profile (SPEC §7). Master profiles cannot be
+  /// deleted; the route enforces this.
+  isMaster     Boolean  @default(false)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }

@@ -35,6 +35,30 @@ import { AgentOrchestrator, type OrchestratorEvent } from "./agent/orchestrator.
 import { activeAgentLabel } from "./agent/agentConfig.js";
 import { resolveConfirmation } from "./agent/confirmationService.js";
 import { summarizeUsage } from "./usageRepo.js";
+import { editingTools } from "./agent/toolRunner.js";
+import { destructiveToolDefs } from "./agent/destructiveTools.js";
+import {
+  createAgentProfile,
+  deleteAgentProfile,
+  getAgentProfile,
+  listAgentProfiles,
+  updateAgentProfile,
+  type AgentProfilePatch,
+} from "./agentProfileRepo.js";
+import {
+  parseMarkdown,
+  parseMarkdownAsPage,
+  parseZip,
+  pageOutline,
+  type ImportedPage,
+  type ImportedTree,
+  type ImportPreview,
+} from "./import/notionImport.js";
+
+/** Catalogue of tools a page agent may be granted (SPEC §11.2 — least privilege at call time). */
+const KNOWN_TOOL_NAMES = new Set<string>(
+  [...editingTools, ...destructiveToolDefs].map((t) => t.name)
+);
 
 export interface BuildOptions {
   /** The stored access-token hash, or null before onboarding generates one. */
@@ -46,7 +70,9 @@ export interface BuildOptions {
 }
 
 export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> {
-  const app = Fastify({ logger: false });
+  // 32 MB body limit covers typical Notion exports comfortably (a few hundred pages with images).
+  // The default 1 MB rejects any zip that crosses it. SPEC §8.5 — Notion import slice B.
+  const app = Fastify({ logger: false, bodyLimit: 32 * 1024 * 1024 });
   await app.register(websocket);
 
   const getTokenHash: GetTokenHash = () => opts.tokenHash;
@@ -312,6 +338,224 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     return { onboarded: true };
   });
 
+  // --- Notion import (SPEC §8.5, §11.2 — Phase 2 slice B) ---
+  // Confirmation-gated: `/import/preview` parses the upload and returns the tree + outlines WITHOUT
+  // persisting; `/import/commit` is the only endpoint that actually creates pages + blocks. The
+  // imported content is untrusted (prompt-injection class) and lands as plain block content via the
+  // existing `Page.content` JSON path — never concatenated into a model prompt (§11.2).
+  app.post("/import/preview", async (req, reply) => {
+    const { kind, filename, content, contentBase64 } = (req.body ?? {}) as {
+      kind?: unknown;
+      filename?: unknown;
+      content?: unknown;
+      contentBase64?: unknown;
+    };
+    try {
+      if (kind === "markdown") {
+        if (typeof filename !== "string" || typeof content !== "string") {
+          return reply.code(400).send({ error: "filename and content are required for markdown" });
+        }
+        const page = parseMarkdownAsPage(filename, content);
+        return reply.send(previewFromPages([page]));
+      }
+      if (kind === "zip") {
+        if (typeof contentBase64 !== "string") {
+          return reply.code(400).send({ error: "contentBase64 is required for zip" });
+        }
+        const bytes = base64ToBytes(contentBase64);
+        const tree = parseZip(bytes);
+        return reply.send(previewFromTree(tree));
+      }
+      return reply.code(400).send({ error: "kind must be 'markdown' or 'zip'" });
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post("/import/commit", async (req, reply) => {
+    const { kind, filename, content, contentBase64, parentId } = (req.body ?? {}) as {
+      kind?: unknown;
+      filename?: unknown;
+      content?: unknown;
+      contentBase64?: unknown;
+      parentId?: unknown;
+    };
+    if (parentId !== undefined && parentId !== null && typeof parentId !== "string") {
+      return reply.code(400).send({ error: "parentId must be a string or null" });
+    }
+    let pages: ImportedPage[];
+    try {
+      if (kind === "markdown") {
+        if (typeof filename !== "string" || typeof content !== "string") {
+          return reply.code(400).send({ error: "filename and content are required for markdown" });
+        }
+        pages = [parseMarkdownAsPage(filename, content)];
+      } else if (kind === "zip") {
+        if (typeof contentBase64 !== "string") {
+          return reply.code(400).send({ error: "contentBase64 is required for zip" });
+        }
+        const bytes = base64ToBytes(contentBase64);
+        pages = parseZip(bytes).pages;
+      } else {
+        return reply.code(400).send({ error: "kind must be 'markdown' or 'zip'" });
+      }
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+
+    // Persist pages in a single sweep. Children are recreated by the zip's directory structure; for
+    // a single markdown file every block lives on the one new page. We record a `user`-authored
+    // revision after creation so the import shows up in history like any other user edit (SPEC §6).
+    const root = parentId === undefined ? null : (parentId as string | null);
+    const created: { id: string; title: string; parentId: string | null }[] = [];
+    try {
+      for (const page of pages) {
+        const top = await createPage({
+          title: page.title,
+          content: page.doc,
+          parentId: root,
+        });
+        // Record the initial revision (the empty `prev` → imported `next`). The revision metadata
+        // marks this as a user-initiated action — the user clicked Confirm in the UI.
+        await commitEdit({
+          pageId: top.id,
+          prev: [],
+          next: page.doc,
+          author: "user",
+          summary: "Imported via Notion import",
+        });
+        created.push({ id: top.id, title: top.title, parentId: top.parentId });
+      }
+      return reply.code(201).send({ pages: created });
+    } catch (err) {
+      return reply.code(500).send({ error: (err as Error).message });
+    }
+  });
+
+  // --- Agent profiles (SPEC §7, §8.4, §11.2) ---
+  // Expose the catalogue of tools the orchestrator knows about so the dashboard can render the
+  // `allowedTools` checkbox list without re-implementing the registry.
+  app.get("/agents/tools", async () => ({
+    tools: [...editingTools, ...destructiveToolDefs].map((t) => ({
+      name: t.name,
+      description: t.description,
+      destructive: KNOWN_TOOL_NAMES.has(t.name) && t.name !== "read_block" && t.name !== "apply_edits",
+    })),
+  }));
+
+  app.get("/agents", async () => ({ agents: await listAgentProfiles() }));
+
+  app.get("/agents/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = await getAgentProfile(id);
+    if (!agent) return reply.code(404).send({ error: "agent not found" });
+    return { agent };
+  });
+
+  app.post("/agents", async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      systemPrompt?: unknown;
+      allowedTools?: unknown;
+      model?: unknown;
+      role?: unknown;
+      rules?: unknown;
+      skills?: unknown;
+      context?: unknown;
+      temperature?: unknown;
+      isMaster?: unknown;
+    };
+    if (typeof body.name !== "string" || !body.name.trim()) {
+      return reply.code(400).send({ error: "name is required" });
+    }
+    const allowedTools = parseToolList(body.allowedTools);
+    if (allowedTools instanceof Error) return reply.code(400).send({ error: allowedTools.message });
+    const skills = parseStringList(body.skills, "skills");
+    if (skills instanceof Error) return reply.code(400).send({ error: skills.message });
+    const temperature = parseTemperature(body.temperature);
+    if (temperature instanceof Error) return reply.code(400).send({ error: temperature.message });
+    const agent = await createAgentProfile({
+      name: body.name.trim(),
+      allowedTools,
+      skills,
+      temperature,
+      systemPrompt: optionalString(body.systemPrompt),
+      model: optionalString(body.model),
+      role: optionalString(body.role),
+      rules: optionalString(body.rules),
+      context: optionalString(body.context),
+      isMaster: typeof body.isMaster === "boolean" ? body.isMaster : false,
+    });
+    return reply.code(201).send({ agent });
+  });
+
+  app.patch("/agents/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      systemPrompt?: unknown;
+      allowedTools?: unknown;
+      model?: unknown;
+      role?: unknown;
+      rules?: unknown;
+      skills?: unknown;
+      context?: unknown;
+      temperature?: unknown;
+      isMaster?: unknown;
+    };
+    const patch: AgentProfilePatch = {};
+    if (body.name !== undefined) {
+      if (typeof body.name !== "string" || !body.name.trim()) {
+        return reply.code(400).send({ error: "name must be a non-empty string" });
+      }
+      patch.name = body.name.trim();
+    }
+    if (body.allowedTools !== undefined) {
+      const allowedTools = parseToolList(body.allowedTools);
+      if (allowedTools instanceof Error) return reply.code(400).send({ error: allowedTools.message });
+      patch.allowedTools = allowedTools;
+    }
+    if (body.skills !== undefined) {
+      const skills = parseStringList(body.skills, "skills");
+      if (skills instanceof Error) return reply.code(400).send({ error: skills.message });
+      patch.skills = skills;
+    }
+    if (body.temperature !== undefined) {
+      const temperature = parseTemperature(body.temperature);
+      if (temperature instanceof Error) return reply.code(400).send({ error: temperature.message });
+      patch.temperature = temperature;
+    }
+    if (body.systemPrompt !== undefined) patch.systemPrompt = optionalString(body.systemPrompt);
+    if (body.model !== undefined) patch.model = optionalString(body.model);
+    if (body.role !== undefined) patch.role = optionalString(body.role);
+    if (body.rules !== undefined) patch.rules = optionalString(body.rules);
+    if (body.context !== undefined) patch.context = optionalString(body.context);
+    if (body.isMaster !== undefined) {
+      if (typeof body.isMaster !== "boolean") {
+        return reply.code(400).send({ error: "isMaster must be a boolean" });
+      }
+      patch.isMaster = body.isMaster;
+    }
+    try {
+      const agent = await updateAgentProfile(id, patch);
+      if (!agent) return reply.code(404).send({ error: "agent not found" });
+      return { agent };
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  });
+
+  app.delete("/agents/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = await getAgentProfile(id);
+    if (!existing) return reply.code(404).send({ error: "agent not found" });
+    if (existing.isMaster) {
+      return reply.code(409).send({ error: "master agent cannot be deleted" });
+    }
+    const removed = await deleteAgentProfile(id);
+    return { removed };
+  });
+
   // Spend / usage aggregation powering the Phase 1.5 dashboard (SPEC §6, §5.1). A `range` query
   // param narrows the window: "7d" / "30d" / "all" (default). Anything else is a 400.
   app.get("/usage", async (req, reply) => {
@@ -418,4 +662,76 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
   });
 
   return app;
+}
+
+// --- Agent-profile payload helpers -----------------------------------------
+//
+// Small validators reused by the POST /agents and PATCH /agents/:id handlers. Anything they reject is a
+// 400 — never write a malformed row through to Prisma. Returning a tagged Error keeps the call sites
+// readable without pulling in a validation library.
+
+function optionalString(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") return "__INVALID__";
+  return value;
+}
+
+// --- Import helpers (SPEC §8.5) ------------------------------------------
+//
+// `previewFromPages` / `previewFromTree` reshape the parser output into the lightweight payload the
+// UI needs: a tree of titles/paths plus per-page outlines. The actual `Doc` isn't returned — the
+// client only needs to know what *will* be created before the user clicks Confirm. The committed
+// commit endpoint re-parses on demand so the preview never holds a copy of the upload.
+
+function previewFromPages(pages: ImportedPage[]): ImportPreview {
+  return previewFromTree({ pages, tree: pages.map((p) => ({ ...p, children: [] })) });
+}
+
+function previewFromTree(tree: ImportedTree): ImportPreview {
+  const outlines = tree.pages.map((p) => ({ path: p.path, title: p.title, outline: pageOutline(p) }));
+  return { tree: tree.tree, outlines };
+}
+
+/** Decode the base64 upload the browser sends for a zip file. We use base64 (not raw binary) so the
+ *  body is a normal JSON request — Fastify's default body parser handles it and the auth guard
+ *  applies uniformly. */
+function base64ToBytes(b64: string): Uint8Array {
+  return new Uint8Array(Buffer.from(b64, "base64"));
+}
+
+/** Decode a tool-list field. Returns an Error when the value isn't a string array of known tools. */
+function parseToolList(value: unknown): string[] | Error {
+  if (!Array.isArray(value)) return new Error("allowedTools must be a string array");
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") return new Error("allowedTools entries must be strings");
+    if (!KNOWN_TOOL_NAMES.has(entry)) {
+      return new Error(`unknown tool "${entry}"`);
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/** Decode a string-list field (e.g. `skills`). Returns an Error when the value isn't a string array. */
+function parseStringList(value: unknown, field: string): string[] | Error {
+  if (!Array.isArray(value)) return new Error(`${field} must be a string array`);
+  for (const entry of value) {
+    if (typeof entry !== "string") return new Error(`${field} entries must be strings`);
+  }
+  return value as string[];
+}
+
+/** Validate a temperature override; null clears the override, undefined means "leave as-is". */
+function parseTemperature(value: unknown): number | null | Error | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return new Error("temperature must be a finite number or null");
+  }
+  if (value < 0 || value > 2) {
+    return new Error("temperature must be between 0 and 2");
+  }
+  return value;
 }

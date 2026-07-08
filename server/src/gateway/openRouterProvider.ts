@@ -43,6 +43,9 @@ export class OpenRouterProvider implements ModelProvider {
       stream_options: { include_usage: true },
       messages: params.messages.map(toWireMessage),
       ...(params.tools?.length ? { tools: params.tools.map(toWireTool) } : {}),
+      ...(params.temperature !== undefined && params.temperature !== null
+        ? { temperature: params.temperature }
+        : {}),
     };
 
     const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {

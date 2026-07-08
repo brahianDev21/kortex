@@ -3,7 +3,15 @@
 // Pure, immutable, ID-anchored operations over the BlockNote-shaped document (SPEC §7.2). Every
 // mutating op clones the input, targets blocks by stable `id` (never index), walks nested `children`,
 // and throws if a targeted id is missing so a batch can be rejected atomically.
-import type { Block, Doc, OutlineEntry, InsertPosition } from "./types.js";
+import type {
+  Block,
+  Doc,
+  OutlineEntry,
+  InsertPosition,
+  TableColumn,
+  TableProps,
+  TableRow,
+} from "./types.js";
 
 const SUMMARY_MAX = 80;
 
@@ -21,8 +29,51 @@ export function buildOutline(doc: Doc): OutlineEntry[] {
 }
 
 function summarize(block: Block): string {
+  // A table is summarized by its shape (rows × columns) and the column headers, so the agent can target it
+  // by id without dumping the full grid into the outline (SPEC §7.2 — progressive disclosure).
+  if (block.type === "table") return summarizeTable(block.props);
   const text = (block.text ?? "").replace(/\s+/g, " ").trim();
   return text.length > SUMMARY_MAX ? `${text.slice(0, SUMMARY_MAX - 1)}…` : text;
+}
+
+function summarizeTable(props: unknown): string {
+  const table = parseTableProps(props);
+  if (!table) return "table";
+  const cols = table.columns.map((c) => c.name).join(", ");
+  return `table ${table.rows.length}×${table.columns.length} (${cols})`;
+}
+
+/** Rebuild the table block summary from props + sizes (used after structural mutations). */
+function tableSummary(props: unknown, rowsLen: number, colsLen: number): string {
+  const table = parseTableProps(props);
+  if (!table) return `table ${rowsLen}×${colsLen}`;
+  return `table ${table.rows.length}×${table.columns.length} (${table.columns.map((c) => c.name).join(", ")})`;
+}
+
+/** Safe parser — a stray `props` shape shouldn't crash the outline, just fall back to "table". */
+function parseTableProps(props: unknown): TableProps | null {
+  if (!props || typeof props !== "object") return null;
+  const p = props as { columns?: unknown; rows?: unknown };
+  if (!Array.isArray(p.columns) || !Array.isArray(p.rows)) return null;
+  const columns: TableColumn[] = [];
+  for (const c of p.columns) {
+    if (!c || typeof c !== "object") return null;
+    const cc = c as { id?: unknown; name?: unknown };
+    if (typeof cc.id !== "string" || typeof cc.name !== "string") return null;
+    columns.push({ id: cc.id, name: cc.name });
+  }
+  const rows: TableRow[] = [];
+  for (const r of p.rows) {
+    if (!r || typeof r !== "object") return null;
+    const rr = r as { id?: unknown; cells?: unknown };
+    if (typeof rr.id !== "string" || !rr.cells || typeof rr.cells !== "object") return null;
+    const cells: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rr.cells as Record<string, unknown>)) {
+      cells[k] = typeof v === "string" ? v : String(v ?? "");
+    }
+    rows.push({ id: rr.id, cells });
+  }
+  return { columns, rows };
 }
 
 /** Find a block by id anywhere in the tree (returns a reference within `doc`). */
@@ -108,5 +159,88 @@ export function moveBlock(
   if (!at) throw new Error(`move_block: anchor block "${args.anchorId}" not found`);
   const index = args.position === "before" ? at.index : at.index + 1;
   at.parent.splice(index, 0, moved!);
+  return next;
+}
+
+// --- Tables (SPEC §7.1 — structured tools) ----------------------------------
+//
+// These helpers compose into the same atomic `applyBatch` path as the generic block ops. They clone, throw
+// on a missing/malformed target, and never mutate the input. The outline summarizes a table as
+// `table R×C (col1, col2, ...)`; `read_block` returns the table block itself (full props), so the agent can
+// inspect row ids / column ids before adding rows or cells.
+
+/** Build a fresh table block. Caller picks the `id` so it can reference it in the same batch (insert anchor). */
+export function buildTableBlock(id: string, props: TableProps): Block {
+  return {
+    id,
+    type: "table",
+    props: {
+      columns: props.columns.map((c) => ({ id: c.id, name: c.name })),
+      rows: props.rows.map((r) => ({ id: r.id, cells: { ...r.cells } })),
+    },
+    text: `table ${props.rows.length}×${props.columns.length}`,
+  };
+}
+
+/**
+ * Append a row to an existing table. The row id is generated deterministically from a counter the caller
+ * passes (the controller bumps it per op) so batch apply stays reproducible. Cells are merged by column
+ * id — unknown columns are ignored so an agent typo never widens the schema.
+ */
+export function addRow(doc: Doc, tableId: string, args: { rowId: string; cells: Record<string, string> }): Doc {
+  const next = clone(doc);
+  const at = locate(next, tableId);
+  if (!at) throw new Error(`add_row: table "${tableId}" not found`);
+  if (at.block.type !== "table") throw new Error(`add_row: block "${tableId}" is not a table`);
+  const table = parseTableProps(at.block.props);
+  if (!table) throw new Error(`add_row: table "${tableId}" has malformed props`);
+  const filteredCells: Record<string, string> = {};
+  for (const col of table.columns) {
+    filteredCells[col.id] = args.cells[col.id] ?? "";
+  }
+  const newRows = [...table.rows, { id: args.rowId, cells: filteredCells }];
+  at.block.props = { columns: table.columns, rows: newRows };
+  at.block.text = tableSummary(at.block.props, newRows.length, table.columns.length);
+  return next;
+}
+
+/** Append a column to an existing table. Existing rows get an empty cell for the new column. */
+export function addColumn(doc: Doc, tableId: string, args: { columnId: string; name: string }): Doc {
+  const next = clone(doc);
+  const at = locate(next, tableId);
+  if (!at) throw new Error(`add_column: table "${tableId}" not found`);
+  if (at.block.type !== "table") throw new Error(`add_column: block "${tableId}" is not a table`);
+  const table = parseTableProps(at.block.props);
+  if (!table) throw new Error(`add_column: table "${tableId}" has malformed props`);
+  if (table.columns.some((c) => c.id === args.columnId)) {
+    throw new Error(`add_column: column "${args.columnId}" already exists in table "${tableId}"`);
+  }
+  const newColumns = [...table.columns, { id: args.columnId, name: args.name }];
+  const newRows = table.rows.map((r) => ({ id: r.id, cells: { ...r.cells, [args.columnId]: "" } }));
+  at.block.props = { columns: newColumns, rows: newRows };
+  at.block.text = tableSummary(at.block.props, newRows.length, newColumns.length);
+  return next;
+}
+
+/** Update a single cell by `tableId` + `rowId` + `columnId`. Throws if any id is unknown. */
+export function updateCell(
+  doc: Doc,
+  args: { tableId: string; rowId: string; columnId: string; value: string }
+): Doc {
+  const next = clone(doc);
+  const at = locate(next, args.tableId);
+  if (!at) throw new Error(`update_cell: table "${args.tableId}" not found`);
+  if (at.block.type !== "table") throw new Error(`update_cell: block "${args.tableId}" is not a table`);
+  const table = parseTableProps(at.block.props);
+  if (!table) throw new Error(`update_cell: table "${args.tableId}" has malformed props`);
+  if (!table.columns.some((c) => c.id === args.columnId)) {
+    throw new Error(`update_cell: column "${args.columnId}" not found in table "${args.tableId}"`);
+  }
+  const rowIdx = table.rows.findIndex((r) => r.id === args.rowId);
+  if (rowIdx === -1) throw new Error(`update_cell: row "${args.rowId}" not found in table "${args.tableId}"`);
+  const newRows = table.rows.map((r, i) =>
+    i === rowIdx ? { ...r, cells: { ...r.cells, [args.columnId]: args.value } } : r
+  );
+  at.block.props = { columns: table.columns, rows: newRows };
   return next;
 }

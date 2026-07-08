@@ -76,3 +76,111 @@ describe("agent-authored block with no stash", () => {
     expect(docToBlockNote([])).toEqual([]);
   });
 });
+
+// --- Structured tables (SPEC §7.1 — Phase 2) -------------------------------
+// An agent-built table reaches the web as a Doc block of `type: "table"` with a `props.columns` /
+// `props.rows` payload. There is no `bnType` stash (the agent never went through BlockNote), so the fidelity
+// path doesn't apply — the table branch in `docToBlockNote` must rebuild a BlockNote `TableContent` from
+// the canonical Doc shape so the editor renders rows × columns of cells.
+
+describe("Doc-table → BlockNote (SPEC §7.1, §8)", () => {
+  it("renders an agent-authored table (no stash) as a BlockNote table with rows of cells", () => {
+    const doc: Doc = [
+      {
+        id: "t",
+        type: "table",
+        text: "table 2×2 (Item, Cost)",
+        props: {
+          columns: [
+            { id: "c1", name: "Item" },
+            { id: "c2", name: "Cost" },
+          ],
+          rows: [
+            { id: "r1", cells: { c1: "Rent", c2: "1000" } },
+            { id: "r2", cells: { c1: "Food", c2: "300" } },
+          ],
+        },
+      },
+    ];
+    const [block] = docToBlockNote(doc);
+    expect(block?.type).toBe("table");
+    expect(block?.id).toBe("t");
+    // BlockNote TableContent shape: rows of cells, each cell is an array of inlines.
+    const content = block?.content as {
+      type: string;
+      columnWidths: unknown[];
+      rows: { cells: unknown[][] }[];
+    };
+    expect(content.type).toBe("tableContent");
+    expect(content.columnWidths).toHaveLength(2);
+    expect(content.rows).toHaveLength(2);
+    expect(inlineToPlain(content.rows[0]!.cells[0])).toBe("Rent");
+    expect(inlineToPlain(content.rows[1]!.cells[1])).toBe("300");
+  });
+
+  it("renders a header-row bolding so the column titles stand out from data rows", () => {
+    const doc: Doc = [
+      {
+        id: "t",
+        type: "table",
+        text: "table 1×1",
+        props: {
+          columns: [{ id: "c1", name: "Name" }],
+          rows: [{ id: "r1", cells: { c1: "Ada" } }],
+        },
+      },
+    ];
+    const [block] = docToBlockNote(doc);
+    // cells[0] is the first cell = an array of inlines; cells[0][0] is the first inline node.
+    const content = block?.content as { rows: { cells: { styles: Record<string, unknown> }[][] }[] };
+    expect(content.rows[0]!.cells[0]![0]!.styles).toMatchObject({ bold: true });
+  });
+
+  it("fills missing cells with empty inlines (no `undefined` slips into BlockNote)", () => {
+    const doc: Doc = [
+      {
+        id: "t",
+        type: "table",
+        text: "table 1×1",
+        props: {
+          columns: [{ id: "c1", name: "A" }],
+          rows: [{ id: "r1", cells: {} }],
+        },
+      },
+    ];
+    const [block] = docToBlockNote(doc);
+    const content = block?.content as { rows: { cells: unknown[][] }[] };
+    expect(content.rows[0]!.cells).toHaveLength(1);
+    expect(content.rows[0]!.cells[0]).toEqual([]);
+  });
+
+  it("round-trips an agent-built Doc table back to the same BlockNote shape on reload", () => {
+    // The agent creates a table via `create_table` and writes the Doc props directly into Page.content.
+    // On reload we re-derive the BlockNote table content from those props. No BlockNote stash needed.
+    const doc: Doc = [
+      {
+        id: "t",
+        type: "table",
+        text: "table 2×2",
+        props: {
+          columns: [
+            { id: "c1", name: "A" },
+            { id: "c2", name: "B" },
+          ],
+          rows: [
+            { id: "r1", cells: { c1: "x", c2: "y" } },
+            { id: "r2", cells: { c1: "p", c2: "q" } },
+          ],
+        },
+      },
+    ];
+    const [block] = docToBlockNote(doc);
+    expect(block).toMatchObject({ id: "t", type: "table" });
+    const content = block?.content as { rows: { cells: unknown[][] }[] };
+    expect(content.rows).toHaveLength(2);
+    expect(inlineToPlain(content.rows[0]!.cells[0])).toBe("x");
+    expect(inlineToPlain(content.rows[1]!.cells[1])).toBe("q");
+    // Same shape on a second reload (deterministic round-trip).
+    expect(docToBlockNote(doc)).toEqual(docToBlockNote(doc));
+  });
+});

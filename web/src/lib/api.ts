@@ -132,6 +132,92 @@ export interface UsageSummary {
 /** Date-range filter for the usage view; "all" omits the query param. */
 export type UsageRange = "7d" | "30d" | "all";
 
+/** An agent profile as the dashboard editor sees it (SPEC §8.4, §11.2). */
+export interface AgentProfile {
+  id: string;
+  name: string;
+  /** Legacy free-form prompt. Kept for backward compatibility but no longer composed into the prompt. */
+  systemPrompt: string | null;
+  allowedTools: string[];
+  model: string | null;
+  role: string | null;
+  rules: string | null;
+  skills: string[];
+  context: string | null;
+  temperature: number | null;
+  isMaster: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One tool from the orchestrator's catalogue (SPEC §11.2). */
+export interface AgentTool {
+  name: string;
+  description: string;
+  /** True for destructive tools that are confirmation-gated at call time. */
+  destructive: boolean;
+}
+
+/** Editable fields shared by POST /agents and PATCH /agents/:id. */
+export interface AgentProfileEditableFields {
+  name?: string;
+  systemPrompt?: string | null;
+  allowedTools?: string[];
+  model?: string | null;
+  role?: string | null;
+  rules?: string | null;
+  skills?: string[];
+  context?: string | null;
+  temperature?: number | null;
+  isMaster?: boolean;
+}
+
+// --- Notion import (SPEC §8.5) -------------------------------------------
+
+/** One outline row in a Notion import preview. Mirrors the agent's outline shape. */
+export interface ImportOutlineEntry {
+  id: string;
+  type: string;
+  summary: string;
+  depth: number;
+}
+
+/** One page in a parsed import — root + nested children matching the workspace's tree shape. */
+export interface ImportTreeNode {
+  path: string;
+  title: string;
+  doc: Doc;
+  rootBlockIds: string[];
+  children: ImportTreeNode[];
+}
+
+/** The `POST /import/preview` payload — a tree + per-page outlines; nothing is persisted. */
+export interface ImportPreviewPayload {
+  tree: ImportTreeNode[];
+  outlines: { path: string; title: string; outline: ImportOutlineEntry[] }[];
+}
+
+/** What `POST /import/commit` returns on success — the pages that were actually created. */
+export interface ImportCommitPayload {
+  pages: { id: string; title: string; parentId: string | null }[];
+}
+
+/** Payload for the two import endpoints. `kind` is the discriminator; for a zip the file is sent
+ *  as base64 because the body is JSON (uniform auth + body parsing). */
+export interface ImportMarkdownRequest {
+  kind: "markdown";
+  filename: string;
+  content: string;
+  parentId?: string | null;
+}
+export interface ImportZipRequest {
+  kind: "zip";
+  contentBase64: string;
+  filename?: string;
+  parentId?: string | null;
+}
+export type ImportRequest = ImportMarkdownRequest | ImportZipRequest;
+
 export const api = {
   status: () => request<OnboardingStatus>("/onboarding/status"),
   palettes: () => request<{ palettes: Palette[] }>("/onboarding/palettes").then((r) => r.palettes),
@@ -212,5 +298,38 @@ export const api = {
     request<{ page: PageMeta; createdProfileId: string | null }>(`/pages/${id}/ownership`, {
       method: "POST",
       body: JSON.stringify({ choice }),
+    }),
+
+  // --- Agent profiles (SPEC §7, §8.4) ---
+  agents: () => request<{ agents: AgentProfile[] }>("/agents").then((r) => r.agents),
+  agent: (id: string) =>
+    request<{ agent: AgentProfile }>(`/agents/${id}`).then((r) => r.agent),
+  agentTools: () =>
+    request<{ tools: AgentTool[] }>("/agents/tools").then((r) => r.tools),
+  createAgent: (fields: AgentProfileEditableFields) =>
+    request<{ agent: AgentProfile }>("/agents", {
+      method: "POST",
+      body: JSON.stringify(fields),
+    }).then((r) => r.agent),
+  updateAgent: (id: string, patch: AgentProfileEditableFields) =>
+    request<{ agent: AgentProfile }>(`/agents/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }).then((r) => r.agent),
+  deleteAgent: (id: string) =>
+    request<{ removed: number }>(`/agents/${id}`, { method: "DELETE" }).then((r) => r.removed),
+
+  // --- Notion import (SPEC §8.5) ---
+  // The preview endpoint parses the upload and returns a tree + outlines; it never persists. The
+  // commit endpoint is the only one that creates pages — confirmation-gated, per SPEC §11.2.
+  importPreview: (req: ImportRequest) =>
+    request<ImportPreviewPayload>("/import/preview", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  importCommit: (req: ImportRequest) =>
+    request<ImportCommitPayload>("/import/commit", {
+      method: "POST",
+      body: JSON.stringify(req),
     }),
 };

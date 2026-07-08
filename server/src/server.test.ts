@@ -3,6 +3,7 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
+import { zipSync } from "fflate";
 import { buildServer } from "./server.js";
 import { generateToken, hashToken } from "./auth/token.js";
 import { prisma } from "./db.js";
@@ -201,6 +202,122 @@ describe("Page tree routes (SPEC §7, §8.3)", () => {
     expect(res.statusCode).toBe(400);
   });
 });
+
+describe("Notion import routes (SPEC §8.5, §11.2 — Phase 2 slice B)", () => {
+  beforeEach(async () => {
+    await prisma.pageRevision.deleteMany();
+    await prisma.page.deleteMany();
+  });
+
+  it("POST /import/preview: parses markdown and returns a tree + outline WITHOUT persisting", async () => {
+    const md = ["# My Page", "", "- one", "- two"].join("\n");
+    const res = await app.inject({
+      method: "POST",
+      url: "/import/preview",
+      headers: auth(VALID),
+      payload: { kind: "markdown", filename: "my-page.md", content: md },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.outlines).toHaveLength(1);
+    expect(body.outlines[0].title).toBe("My Page");
+    expect(body.outlines[0].outline.some((e: { type: string }) => e.type === "h1")).toBe(true);
+    expect(body.tree).toHaveLength(1);
+    expect(body.tree[0].title).toBe("My Page");
+
+    // Critical: preview must NOT have created any pages.
+    const tree = await app.inject({ method: "GET", url: "/pages", headers: auth(VALID) });
+    expect(tree.json().pages).toEqual([]);
+  });
+
+  it("POST /import/preview: parses a zip and surfaces nested pages in the tree", async () => {
+    const enc = new TextEncoder();
+    const zip = zipSync({
+      "Top a.md": enc.encode("# Top\n\nHello."),
+      "Sub b.md": enc.encode("## Sub\n\n- bullet"),
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: "/import/preview",
+      headers: auth(VALID),
+      payload: { kind: "zip", contentBase64: bytesToBase64(zip) },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.outlines.map((o: { title: string }) => o.title).sort()).toEqual(["Sub", "Top"]);
+    // Still nothing in the DB.
+    const tree = await app.inject({ method: "GET", url: "/pages", headers: auth(VALID) });
+    expect(tree.json().pages).toEqual([]);
+  });
+
+  it("POST /import/commit: creates pages with the parsed Doc content and records a revision", async () => {
+    const md = ["# Imported Heading", "", "First paragraph."].join("\n");
+    const res = await app.inject({
+      method: "POST",
+      url: "/import/commit",
+      headers: auth(VALID),
+      payload: { kind: "markdown", filename: "import.md", content: md },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.pages).toHaveLength(1);
+    const created = body.pages[0];
+    expect(created.title).toBe("Imported Heading");
+
+    // The new page is in the tree with the right content.
+    const tree = await app.inject({ method: "GET", url: "/pages", headers: auth(VALID) });
+    const inTree = tree.json().pages.find((p: { id: string }) => p.id === created.id);
+    expect(inTree).toBeDefined();
+    const live = await app.inject({
+      method: "GET",
+      url: `/pages/${created.id}/versions/0`,
+      headers: auth(VALID),
+    });
+    const blocks = live.json().content;
+    expect(blocks[0]).toMatchObject({ type: "h1", text: "Imported Heading" });
+
+    // A revision was recorded (commit goes through the same atomic path as a user edit).
+    const revs = await app.inject({
+      method: "GET",
+      url: `/pages/${created.id}/revisions`,
+      headers: auth(VALID),
+    });
+    expect(revs.json().revisions).toHaveLength(1);
+    expect(revs.json().revisions[0].author).toBe("user");
+  });
+
+  it("POST /import/commit: zip with two pages creates two top-level pages", async () => {
+    const enc = new TextEncoder();
+    const zip = zipSync({
+      "A.md": enc.encode("# A\n\nAlpha."),
+      "B.md": enc.encode("# B\n\nBravo."),
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: "/import/commit",
+      headers: auth(VALID),
+      payload: { kind: "zip", contentBase64: bytesToBase64(zip) },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().pages).toHaveLength(2);
+  });
+
+  it("POST /import/preview: rejects unknown `kind` with 400", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/import/preview",
+      headers: auth(VALID),
+      payload: { kind: "pdf", filename: "x.pdf" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+});
+
+// --- helpers (server.test.ts scope) --------------------------------------
+
+function bytesToBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("base64");
+}
 
 describe("Master-agent chat routes (SPEC §7, §8.2)", () => {
   const KEY = randomBytes(32);

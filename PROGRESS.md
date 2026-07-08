@@ -3,7 +3,7 @@
 Status of the behavioral features (`features/*.feature`) and SPEC phases. Updated whenever a feature
 is completed. Legend: ✅ done · 🟡 partial · ⬜ todo.
 
-_Last updated: 2026-07-03_ · **9 features done + web shell/editor/tree** — Milestone 0 de-risked ✅ (authentication, secret-encryption, model-gateway, agent-block-editing) + page-tree backend + master-agent-chat (WS interrupt + live confirmation-gating) + prompt-injection-guardrails + page-revisions + onboarding (backend + live-repaint screens) + `web/` app (connect gate, theme system, onboarding UI, master-chat surface, **BlockNote editor + page tree + trash/restore**)
+_Last updated: 2026-07-08_ · **Phase 2 complete (per-page agent profiles + dashboard editor · structured tables · Notion import md/zip)** · 9 features done + web shell/editor/tree — Milestone 0 de-risked ✅ (authentication, secret-encryption, model-gateway, agent-block-editing) + page-tree backend + master-agent-chat (WS interrupt + live confirmation-gating) + prompt-injection-guardrails + page-revisions + onboarding (backend + live-repaint screens) + `web/` app (connect gate, theme system, onboarding UI, master-chat surface, **BlockNote editor + page tree + trash/restore**)
 
 ## Milestone 0 — de-risk the core bet (SPEC §12)
 | Status | Feature | Notes |
@@ -27,7 +27,7 @@ _Last updated: 2026-07-03_ · **9 features done + web shell/editor/tree** — Mi
 | Status | Area | Notes |
 |---|---|---|
 | ✅ | Phase 1.5 — Dashboard | **Done.** `GET /usage` + `summarizeUsage` (totals · byDay · byModel · **byAgent**, all range-filterable via `?range=7d\|30d\|all`); Dashboard screen with model control, **OpenRouter key rotation** (`PUT /model-key`), totals cards, inline-SVG spend chart, per-model + **per-agent** breakdowns, and a 7d/30d/All range selector. Acceptance spec `features/dashboard.feature` (`@phase1_5`) bound to the Cucumber harness. |
-| ⬜ | Phase 2 | Per-page agent profiles, Notion import, structured tables/DBs. |
+| ✅ | Phase 2 | **Done (3 slices).** **Per-page agent profiles + dashboard editor:** `AgentProfile` extended to SPEC §6 (`role`, `rules`, `skills`, `context`, `temperature`, `isMaster`; `systemPrompt` kept legacy) + migration; `agentProfileRepo` CRUD; `buildPageAgentConfig` composes the prompt from the new fields (outline still `<page_outline untrusted-data>`, least-privilege preserved, `temperature` threaded to the gateway); `/agents` GET·POST·PATCH·DELETE + `GET /agents/tools` (isMaster delete rejected); web `AgentManager` screen. **Structured tables/DBs:** table as `Block type:"table"` w/ `props {columns, rows}`; `create_table`/`add_row`/`add_column`/`update_cell` BlockOps (discover-before-edit, atomic apply); outline `table R×C`; `blocks.ts` renders agent-built tables. **Notion import (md/zip):** `import/notionImport.ts` (`parseMarkdown` headings/lists/checklist/quote/code/tables/`<details>` toggles + `parseZip` folder→subpage via `fflate`); `POST /import/preview` (no persist) + `/import/commit` (confirmation-gated, content as untrusted blocks); web `ImportNotion` screen. New deps `fflate@0.8.3` + `marked@14.1.4` (both MIT, AGPL-compatible). Specs `features/{per-page-agent-profiles,structured-tables,notion-import}.feature` (`@phase2`); deterministic coverage via Vitest (server 247 / web 49 green). |
 | ⬜ | Phase 3 | Voice (STT/TTS), Android via Capacitor. |
 | ⬜ | Phase 4 | Offline/CRDT sync, direct providers/Ollama, proactive agents. |
 

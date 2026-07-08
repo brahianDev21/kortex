@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type UsageRange } from "./api";
+import {
+  api,
+  type ImportCommitPayload,
+  type ImportPreviewPayload,
+  type ImportRequest,
+  type UsageRange,
+} from "./api";
 
 /** The four themes are static for a given backend build — fetch once and keep. */
 export function usePalettes() {
@@ -55,6 +61,74 @@ export function useSetModelKey() {
       queryClient.setQueryData(["status"], status);
       void queryClient.invalidateQueries({ queryKey: ["status"] });
       void queryClient.invalidateQueries({ queryKey: ["usage"] });
+    },
+  });
+}
+
+// --- Agent profiles (SPEC §7, §8.4) ----------------------------------------
+
+/** The orchestrator's known tool catalogue — used by the AgentManager checkbox list. */
+export function useAgentTools() {
+  return useQuery({ queryKey: ["agent-tools"], queryFn: api.agentTools, staleTime: Infinity });
+}
+
+/** All agent profiles in the workspace, ordered as the backend returns them. */
+export function useAgents() {
+  return useQuery({ queryKey: ["agents"], queryFn: api.agents });
+}
+
+/** Create a new agent profile. Invalidates the list so the new row appears immediately. */
+export function useCreateAgent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: api.createAgent,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+    },
+  });
+}
+
+/** Patch an existing agent profile. Invalidates both the list and any single-agent queries. */
+export function useUpdateAgent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: Parameters<typeof api.updateAgent>[1] }) =>
+      api.updateAgent(id, patch),
+    onSuccess: (agent) => {
+      queryClient.setQueryData(["agent", agent.id], agent);
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+    },
+  });
+}
+
+/** Delete an agent profile. Refuses master profiles (server enforces; we propagate the error). */
+export function useDeleteAgent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteAgent(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+    },
+  });
+}
+
+// --- Notion import (SPEC §8.5) -------------------------------------------
+
+/** Preview mutation — parses the upload, returns tree + outlines, persists nothing. */
+export function useImportPreview() {
+  return useMutation<ImportPreviewPayload, Error, ImportRequest>({
+    mutationFn: (req) => api.importPreview(req),
+  });
+}
+
+/** Commit mutation — creates the pages+blocks the preview returned. On success the page tree is
+ *  refreshed so the new pages show up in the sidebar immediately. */
+export function useImportCommit() {
+  const queryClient = useQueryClient();
+  return useMutation<ImportCommitPayload, Error, ImportRequest>({
+    mutationFn: (req) => api.importCommit(req),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["tree"] });
     },
   });
 }

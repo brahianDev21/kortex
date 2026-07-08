@@ -161,3 +161,153 @@ describe("section lock + interrupt (SPEC §7.2)", () => {
     expect(status.rolledBack).toBe(false);
   });
 });
+
+// --- Structured tables (SPEC §7.1 — Phase 2) -------------------------------
+// The contract for table ops inside apply_edits: create_table anchors like an insert (anchor must exist,
+// no read required for the brand-new table), add_row / add_column / update_cell inherit the
+// discover-before-edit rule on the target table, and the whole batch is still atomic — one batch, one
+// revision, all-or-nothing.
+
+describe("structured tables via apply_edits (SPEC §7.1)", () => {
+  it("create_table + add_row + add_column compose into one batch and one revision", async () => {
+    const page = await createPage({ content: fixture() });
+    const ctrl = new EditController({ agentProfileId: "finance" });
+    await ctrl.load(page.id);
+    ctrl.beginTurn();
+
+    // create_table needs an anchor (b_02 already exists) and NO read of the new table id. The
+    // `create_table` op itself satisfies discover-before-edit for subsequent ops on the same blockId in
+    // this batch (the model "discovered" the table by composing it).
+    ctrl.readBlock("b_02");
+
+    await ctrl.applyBatch(
+      page.id,
+      [
+        {
+          kind: "create_table",
+          blockId: "b_new",
+          anchorId: "b_02",
+          position: "after",
+          props: {
+            columns: [
+              { id: "c1", name: "Item" },
+              { id: "c2", name: "Cost" },
+            ],
+            rows: [{ id: "r1", cells: { c1: "Rent", c2: "1000" } }],
+          },
+        },
+        { kind: "add_row", id: "b_new", cells: { c1: "Food", c2: "300", c_unknown: "ignored" } },
+      ],
+      { summary: "create budget table" }
+    );
+
+    const doc = (await getPageContent(page.id))!;
+    const newTable = findBlock(doc, "b_new");
+    expect(newTable?.type).toBe("table");
+    const props = newTable?.props as {
+      columns: { id: string; name: string }[];
+      rows: { cells: Record<string, string> }[];
+    };
+    expect(props.columns.map((c) => c.name)).toEqual(["Item", "Cost"]);
+    expect(props.rows[0]?.cells).toEqual({ c1: "Rent", c2: "1000" });
+    // Cells for unknown columns are filtered out — add_row never widens the schema.
+    expect(props.rows[1]?.cells).toEqual({ c1: "Food", c2: "300" });
+
+    // Exactly one PageRevision for the whole batch.
+    expect(await prisma.pageRevision.count({ where: { pageId: page.id } })).toBe(1);
+  });
+
+  it("add_column requires the target table to be read this turn (discover-before-edit)", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc(fixture());
+    ctrl.beginTurn();
+    expect(() =>
+      ctrl.applyBatchInMemory([{ kind: "add_column", id: "b_03", name: "Notes" }])
+    ).toThrow(/not read this turn/);
+    // Page unchanged.
+    const block = findBlock(ctrl.getDoc(), "b_03");
+    expect(block?.type).toBe("table");
+  });
+
+  it("update_cell respects discover-before-edit on the table, then applies atomically", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([
+      {
+        id: "t",
+        type: "table",
+        props: {
+          columns: [{ id: "c1", name: "A" }],
+          rows: [{ id: "r1", cells: { c1: "old" } }],
+        },
+        text: "table 1×1 (A)",
+      },
+    ]);
+    ctrl.beginTurn();
+    ctrl.readBlock("t");
+    ctrl.applyBatchInMemory([
+      { kind: "update_cell", tableId: "t", rowId: "r1", columnId: "c1", value: "new" },
+    ]);
+    const props = (findBlock(ctrl.getDoc(), "t")?.props as { rows: { cells: Record<string, string> }[] });
+    expect(props.rows[0]!.cells.c1).toBe("new");
+  });
+
+  it("rejects the whole table batch when one op targets a missing row id", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([
+      {
+        id: "t",
+        type: "table",
+        props: {
+          columns: [{ id: "c1", name: "A" }],
+          rows: [{ id: "r1", cells: { c1: "old" } }],
+        },
+        text: "table 1×1 (A)",
+      },
+    ]);
+    ctrl.beginTurn();
+    ctrl.readBlock("t");
+    expect(() =>
+      ctrl.applyBatchInMemory([
+        { kind: "update_cell", tableId: "t", rowId: "r1", columnId: "c1", value: "ok" },
+        { kind: "update_cell", tableId: "t", rowId: "r_missing", columnId: "c1", value: "bad" },
+      ])
+    ).toThrow(BatchRejected);
+    // No change committed — atomic apply.
+    const props = (findBlock(ctrl.getDoc(), "t")?.props as { rows: { cells: Record<string, string> }[] });
+    expect(props.rows[0]!.cells.c1).toBe("old");
+  });
+
+  it("create_table rejects an anchor that does not exist", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc(fixture());
+    ctrl.beginTurn();
+    expect(() =>
+      ctrl.applyBatchInMemory([
+        {
+          kind: "create_table",
+          blockId: "b_new",
+          anchorId: "b_missing",
+          position: "after",
+          props: { columns: [{ id: "c1", name: "A" }], rows: [] },
+        },
+      ])
+    ).toThrow(/anchor block "b_missing" not found/);
+  });
+
+  it("create_table rejects a duplicate blockId (no silent overwrite)", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc(fixture());
+    ctrl.beginTurn();
+    expect(() =>
+      ctrl.applyBatchInMemory([
+        {
+          kind: "create_table",
+          blockId: "b_04", // already exists
+          anchorId: "b_02",
+          position: "after",
+          props: { columns: [{ id: "c1", name: "A" }], rows: [] },
+        },
+      ])
+    ).toThrow(/already exists/);
+  });
+});

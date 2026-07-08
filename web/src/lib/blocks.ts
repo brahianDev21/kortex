@@ -39,6 +39,12 @@ export interface BNBlock {
   children?: BNBlock[];
 }
 
+/** Doc-table shape (`server/src/doc/types.ts` TableProps) — narrowed here so the web layer doesn't import server types. */
+interface DocTableProps {
+  columns: { id: string; name: string }[];
+  rows: { id: string; cells: Record<string, string> }[];
+}
+
 // Coarse type labels the agent/outline uses ↔ BlockNote block types.
 const BN_TO_DOC: Record<string, string> = {
   paragraph: "paragraph",
@@ -77,8 +83,9 @@ export function inlineToPlain(content: unknown): string {
     .join("");
 }
 
-function plainToInline(text: string | undefined): BNInline[] {
-  return text ? [{ type: "text", text, styles: {} }] : [];
+function plainToInline(text: string | undefined, bold = false): BNInline[] {
+  if (!text) return [];
+  return [{ type: "text", text, styles: bold ? { bold: true } : {} }];
 }
 
 // --- BlockNote → Doc (save) ----------------------------------------------
@@ -102,6 +109,14 @@ export function blockNoteToDoc(blocks: readonly BNBlock[]): Doc {
 export function docToBlockNote(doc: Doc): BNBlock[] {
   return doc.map((block) => {
     const stash = block.props ?? {};
+
+    // Structured-table path: tables always rebuild from their canonical Doc props — the BlockNote stash
+    // doesn't carry cell text reliably (it's a `TableContent` object, not an inline array), so even a
+    // user-created table round-trips through the Doc shape. This keeps user and agent paths identical.
+    if (block.type === "table") {
+      return { id: block.id, type: "table", props: {}, content: buildTableContent(stash) };
+    }
+
     const inline = stash.inline as BNInline[] | null | undefined;
     const bnType = stash.bnType as string | undefined;
 
@@ -128,8 +143,49 @@ export function docToBlockNote(doc: Doc): BNBlock[] {
   });
 }
 
+function buildTableContent(props: Record<string, unknown>): {
+  type: "tableContent";
+  columnWidths: (number | undefined)[];
+  rows: { cells: BNInline[][] }[];
+} {
+  const table = parseDocTable(props);
+  // Equal-width columns is a safe default; BlockNote recomputes on render. Header row gets bold styling.
+  const columnWidths: (number | undefined)[] = table.columns.map(() => undefined);
+  const rows = table.rows.map((row, rowIdx) => {
+    const cells = table.columns.map((col) => plainToInline(row.cells[col.id] ?? "", rowIdx === 0));
+    return { cells };
+  });
+  return { type: "tableContent", columnWidths, rows };
+}
+
+function parseDocTable(props: Record<string, unknown>): DocTableProps {
+  const empty: DocTableProps = { columns: [], rows: [] };
+  const columns = props.columns;
+  const rows = props.rows;
+  if (!Array.isArray(columns) || !Array.isArray(rows)) return empty;
+  const cols: { id: string; name: string }[] = [];
+  for (const c of columns) {
+    if (!c || typeof c !== "object") continue;
+    const cc = c as { id?: unknown; name?: unknown };
+    if (typeof cc.id === "string" && typeof cc.name === "string") cols.push({ id: cc.id, name: cc.name });
+  }
+  const rs: { id: string; cells: Record<string, string> }[] = [];
+  for (const r of rows) {
+    if (!r || typeof r !== "object") continue;
+    const rr = r as { id?: unknown; cells?: unknown };
+    if (typeof rr.id !== "string" || !rr.cells || typeof rr.cells !== "object") continue;
+    const cells: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rr.cells as Record<string, unknown>)) {
+      cells[k] = typeof v === "string" ? v : String(v ?? "");
+    }
+    rs.push({ id: rr.id, cells });
+  }
+  return { columns: cols, rows: rs };
+}
+
 function fromDocType(docType: string): { type: string; props: Record<string, unknown> } {
   const heading = /^h([1-3])$/.exec(docType);
   if (heading) return { type: "heading", props: { level: Number(heading[1]) } };
+  if (docType === "table") return { type: "table", props: {} };
   return { type: DOC_TO_BN[docType] ?? "paragraph", props: {} };
 }

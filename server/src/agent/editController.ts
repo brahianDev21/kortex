@@ -18,6 +18,10 @@ import {
   updateBlock,
   deleteBlock,
   moveBlock,
+  buildTableBlock,
+  addRow,
+  addColumn,
+  updateCell,
 } from "../doc/document.js";
 import type { Block, BlockOp, Doc, OutlineEntry } from "../doc/types.js";
 import { commitEdit } from "../revisionRepo.js";
@@ -84,11 +88,33 @@ export class EditController {
     if (op.kind === "insert_block" || op.kind === "move_block") {
       if (!findBlock(this.doc, op.anchorId)) return `anchor block "${op.anchorId}" not found`;
     }
+    // Structured-table ops: `create_table` references an anchor by id (the discover-before-edit guardrail
+    // requires the anchor to be readable as any normal insert), but the table block itself is brand new
+    // and needs no prior read. `add_row` / `add_column` mutate an EXISTING table — they inherit the
+    // discover-before-edit rule (read the table once per turn, then it accepts any number of edits).
+    if (op.kind === "create_table") {
+      if (!findBlock(this.doc, op.anchorId)) return `anchor block "${op.anchorId}" not found`;
+      if (findBlock(this.doc, op.blockId)) return `block "${op.blockId}" already exists`;
+    }
+    if (op.kind === "add_row" || op.kind === "add_column" || op.kind === "update_cell") {
+      const tableId = op.kind === "update_cell" ? op.tableId : op.id;
+      const block = findBlock(this.doc, tableId);
+      // A table that's being created in this same batch isn't in `this.doc` yet — `preflightCreateTable`
+      // marked it readable. Allow it through; applyOps will create it first.
+      if (!block && this.readThisTurn.has(tableId)) return null;
+      if (!block) return `table "${tableId}" not found`;
+      if (block.type !== "table") return `block "${tableId}" is not a table`;
+      if (!this.readThisTurn.has(tableId)) {
+        return `table "${tableId}" was not read this turn; call read_block("${tableId}") first`;
+      }
+    }
     return null;
   }
 
   private applyOps(base: Doc, ops: BlockOp[]): Doc {
     let doc = base;
+    let rowSeq = 0;
+    let colSeq = 0;
     for (const op of ops) {
       switch (op.kind) {
         case "insert_block":
@@ -103,6 +129,32 @@ export class EditController {
         case "move_block":
           doc = moveBlock(doc, op.id, { anchorId: op.anchorId, position: op.position });
           break;
+        case "create_table": {
+          const block = buildTableBlock(op.blockId, op.props);
+          doc = insertBlock(doc, { block, anchorId: op.anchorId, position: op.position });
+          break;
+        }
+        case "add_row": {
+          const rowId = `${op.id}__r${++rowSeq}`;
+          doc = this.applyTableOp(() => addRow(doc, op.id, { rowId, cells: op.cells }));
+          break;
+        }
+        case "add_column": {
+          const columnId = `${op.id}__c${++colSeq}`;
+          doc = this.applyTableOp(() => addColumn(doc, op.id, { columnId, name: op.name }));
+          break;
+        }
+        case "update_cell": {
+          doc = this.applyTableOp(() =>
+            updateCell(doc, {
+              tableId: op.tableId,
+              rowId: op.rowId,
+              columnId: op.columnId,
+              value: op.value,
+            })
+          );
+          break;
+        }
       }
     }
     return doc;
@@ -115,8 +167,29 @@ export class EditController {
     }
   }
 
+/**
+ * Pre-pass: for each `create_table` op, mark the new blockId as readable for this turn so later ops in
+ * the same batch (typically `add_row`) inherit discover-before-edit on the about-to-exist table without
+ * the model having to call `read_block` on an id that doesn't exist yet.
+ */
+private preflightCreateTable(ops: BlockOp[]): void {
+  for (const op of ops) {
+    if (op.kind === "create_table") this.readThisTurn.add(op.blockId);
+  }
+}
+
+/** Run a table helper, wrapping any thrown error as BatchRejected so the whole batch is rejected. */
+private applyTableOp(fn: () => Doc): Doc {
+  try {
+    return fn();
+  } catch (err) {
+    throw new BatchRejected((err as Error).message);
+  }
+}
+
   /** Validate + apply a batch in memory (no persistence) — used by non-DB flows and tests. */
   applyBatchInMemory(ops: BlockOp[]): Doc {
+    this.preflightCreateTable(ops);
     this.validateBatch(ops);
     this.doc = this.applyOps(this.doc, ops);
     return this.getDoc();
@@ -132,6 +205,7 @@ export class EditController {
     ops: BlockOp[],
     meta?: { summary?: string }
   ): Promise<{ revisionId: string }> {
+    this.preflightCreateTable(ops);
     this.validateBatch(ops);
     const prevDoc = this.doc;
     const nextDoc = this.applyOps(this.doc, ops);

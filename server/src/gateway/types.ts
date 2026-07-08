@@ -48,6 +48,8 @@ export interface StreamChatParams {
   apiKey: string;
   /** Aborts the in-flight request when the user interrupts the turn (SPEC §7.2). */
   signal?: AbortSignal;
+  /** Per-turn sampling temperature override (SPEC §8.4). Null/undefined = provider default. */
+  temperature?: number | null;
 }
 
 /** The provider abstraction — the seam that is mocked in tests. */

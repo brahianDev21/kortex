@@ -13,8 +13,16 @@ import { PageEditor } from "./PageEditor";
 import { TrashPanel } from "./TrashPanel";
 import { AgentChatPanel } from "./AgentChatPanel";
 import { Dashboard } from "./Dashboard";
+import { AgentManager } from "./AgentManager";
+import { ImportNotion } from "./ImportNotion";
 
-type View = { kind: "home" } | { kind: "page"; id: string } | { kind: "trash" } | { kind: "dashboard" };
+type View =
+  | { kind: "home" }
+  | { kind: "page"; id: string }
+  | { kind: "trash" }
+  | { kind: "dashboard" }
+  | { kind: "agents" }
+  | { kind: "import" };
 
 export function Shell({ status }: { status: OnboardingStatus }): JSX.Element {
   const clearToken = useAuth((s) => s.clearToken);
@@ -34,6 +42,8 @@ export function Shell({ status }: { status: OnboardingStatus }): JSX.Element {
         <nav className="flex flex-col gap-0.5 px-3 pb-2">
           <NavItem label="Home" active={view.kind === "home"} onClick={() => setView({ kind: "home" })} />
           <NavItem label="Dashboard" active={view.kind === "dashboard"} onClick={() => setView({ kind: "dashboard" })} />
+          <NavItem label="Agents" active={view.kind === "agents"} onClick={() => setView({ kind: "agents" })} />
+          <NavItem label="Import" active={view.kind === "import"} onClick={() => setView({ kind: "import" })} />
           <NavItem label="Trash" active={view.kind === "trash"} onClick={() => setView({ kind: "trash" })} />
         </nav>
         <div className="mt-1 border-t border-border pt-3" />
@@ -51,7 +61,9 @@ export function Shell({ status }: { status: OnboardingStatus }): JSX.Element {
 
       <main className="min-h-0">
         {view.kind === "home" && <HomeChat model={status.defaultModel} />}
-        {view.kind === "dashboard" && <Dashboard />}
+        {view.kind === "dashboard" && <Dashboard onOpenAgents={() => setView({ kind: "agents" })} />}
+        {view.kind === "agents" && <AgentManager />}
+        {view.kind === "import" && <ImportNotion onDone={() => setView({ kind: "home" })} />}
         {view.kind === "trash" && <TrashPanel />}
         {view.kind === "page" &&
           (selectedPage ? (

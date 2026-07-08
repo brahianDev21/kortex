@@ -17,6 +17,32 @@ export interface Block {
 
 export type Doc = Block[];
 
+// --- Tables (SPEC §7.1, §8 — Phase 2 structured tools) ----------------------
+//
+// A table is a single Block of `type: "table"` whose `props` carry the canonical schema (columns + rows).
+// It never lives in its own Prisma table — it's content inside `Page.content` JSON, so existing block ops
+// (`update_block`, `delete_block`, …) target it by id like every other block. The structured tools in
+// `toolRunner.ts` (`create_table`, `add_row`, `add_column`) compose into `apply_edits` as table-specific
+// BlockOps that the controller applies atomically through the same transaction path.
+
+/** A table column — stable id lets `updateCell` target individual cells across add/move ops. */
+export interface TableColumn {
+  id: string;
+  name: string;
+}
+
+/** A table row — cells are keyed by column id, so dropping/reordering columns stays a no-op for cells. */
+export interface TableRow {
+  id: string;
+  cells: Record<string, string>;
+}
+
+/** Canonical table props — read by `read_block` (full table) and the outline (summarized as `R×C`). */
+export interface TableProps {
+  columns: TableColumn[];
+  rows: TableRow[];
+}
+
 /** One outline row shown to the agent — ID-annotated, summary only, never raw block internals. */
 export interface OutlineEntry {
   id: string;
@@ -32,4 +58,9 @@ export type BlockOp =
   | { kind: "insert_block"; block: Block; anchorId: string; position: InsertPosition }
   | { kind: "update_block"; id: string; patch: Partial<Omit<Block, "id">> }
   | { kind: "delete_block"; id: string }
-  | { kind: "move_block"; id: string; anchorId: string; position: InsertPosition };
+  | { kind: "move_block"; id: string; anchorId: string; position: InsertPosition }
+  // Structured-table ops (SPEC §7.1): create a new table, append a row, append a column, update a cell.
+  | { kind: "create_table"; blockId: string; anchorId: string; position: InsertPosition; props: TableProps }
+  | { kind: "add_row"; id: string; cells: Record<string, string> }
+  | { kind: "add_column"; id: string; name: string }
+  | { kind: "update_cell"; tableId: string; rowId: string; columnId: string; value: string };

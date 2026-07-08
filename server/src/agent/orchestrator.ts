@@ -76,6 +76,12 @@ function ephemeralProfile(pageId: string, title: string): AgentProfileView {
     systemPrompt: null,
     allowedTools: ["read_block", "apply_edits"],
     model: null,
+    role: null,
+    rules: null,
+    skills: [],
+    context: null,
+    temperature: null,
+    isMaster: false,
     createdAt: now,
     updatedAt: now,
   };
@@ -229,6 +235,7 @@ export class AgentOrchestrator {
         toolRunner,
         agentProfileId: config.agentProfileId,
         signal: ctx.signal,
+        ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       },
       ctx.onEvent
     );

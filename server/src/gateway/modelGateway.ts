@@ -34,6 +34,8 @@ export interface RunTurnParams {
   agentProfileId?: string | null;
   /** When aborted, the tool loop halts cleanly at the next boundary (SPEC §7.2). */
   signal?: AbortSignal;
+  /** Per-turn sampling temperature override (SPEC §8.4). Null/undefined = provider default. */
+  temperature?: number | null;
 }
 
 /** Safety valve so a misbehaving model can't loop forever calling tools. */
@@ -82,6 +84,9 @@ export class ModelGateway {
         tools: effectiveTools,
         apiKey,
         signal: params.signal,
+        ...(params.temperature !== undefined && params.temperature !== null
+          ? { temperature: params.temperature }
+          : {}),
       });
 
       let turnText = "";

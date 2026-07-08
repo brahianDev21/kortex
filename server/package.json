@@ -18,6 +18,8 @@
     "@fastify/websocket": "^11.0.1",
     "@prisma/client": "^6.1.0",
     "fastify": "^5.2.0",
+    "fflate": "^0.8.3",
+    "marked": "^14.1.4",
     "rfc6902": "^5.2.0"
   },
   "devDependencies": {

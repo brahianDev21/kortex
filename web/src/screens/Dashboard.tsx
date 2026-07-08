@@ -16,7 +16,7 @@ import {
 import { useSetDefaultModel, useSetModelKey, useUsage } from "../lib/queries";
 import { Button, Spinner, Tag, TextInput } from "../ui";
 
-export function Dashboard(): JSX.Element {
+export function Dashboard({ onOpenAgents }: { onOpenAgents?: () => void } = {}): JSX.Element {
   const statusQ = useQuery({ queryKey: ["status"], queryFn: api.status });
   const [range, setRange] = useState<UsageRange>("all");
   const usageQ = useUsage(range);
@@ -31,6 +31,21 @@ export function Dashboard(): JSX.Element {
         </div>
         <RangeControl range={range} onChange={setRange} />
       </div>
+
+      {onOpenAgents && (
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed border-border px-4 py-3 text-sm">
+          <p className="text-muted">
+            Each page can have its own agent — role, rules, skills, and the tools it’s allowed to call.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenAgents}
+            className="rounded border border-border px-2.5 py-1 text-xs text-text hover:bg-surface-2"
+          >
+            Manage agents →
+          </button>
+        </div>
+      )}
 
       <section className="mt-6 space-y-3">
         <ModelControl

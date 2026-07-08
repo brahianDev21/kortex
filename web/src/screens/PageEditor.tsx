@@ -109,7 +109,13 @@ function EditorPane({
     return blocks.length ? (blocks as unknown as PartialBlock[]) : undefined;
   }, [initialDoc]);
 
-  const editor = useCreateBlockNote({ initialContent });
+  const editor = useCreateBlockNote({
+    initialContent,
+    // Enable the built-in table block (SPEC §7.1 — Phase 2 structured tables). The default schema ships with
+    // paragraph/headings/lists/etc. but tables are opt-in; without this flag, an agent-built table would
+    // render as the unknown-block fallback.
+    tables: { headers: true },
+  });
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 

@@ -177,6 +177,53 @@ export function moveBlock(
 // `table R×C (col1, col2, ...)`; `read_block` returns the table block itself (full props), so the agent can
 // inspect row ids / column ids before adding rows or cells.
 
+/** A read-only filter over a table's rows, applied client-side after locating the table by id. */
+export interface TableRowFilter {
+  columnId: string;
+  op: "equals" | "contains";
+  value: string;
+}
+
+/** Result of `queryTable` — the table's schema + the rows that survived the optional filter. */
+export interface TableQueryResult {
+  columns: TableColumn[];
+  rows: TableRow[];
+}
+
+/**
+ * Locate a table block by id and return its columns + rows, optionally filtered.
+ *
+ * Read-only: never mutates `doc`. `contains` is case-insensitive substring match; `equals` is exact, also
+ * case-insensitive (so the agent can rely on the same case-folding on both ops). Throws if the target is
+ * missing or is not a table — the caller (the `query_table` tool) wraps that in an `Error: …` string the
+ * model can recover from. Validation of the filter's `columnId` is deferred to the apply step so a typo
+ * returns the same error shape as a missing block.
+ */
+export function queryTable(
+  doc: Doc,
+  tableId: string,
+  filter?: TableRowFilter
+): TableQueryResult {
+  const block = findBlock(doc, tableId);
+  if (!block) throw new Error(`query_table: block "${tableId}" not found`);
+  if (block.type !== "table") throw new Error(`query_table: block "${tableId}" is not a table`);
+  const table = parseTableProps(block.props);
+  if (!table) throw new Error(`query_table: table "${tableId}" has malformed props`);
+  const columns = table.columns;
+  const rows = table.rows;
+  if (!filter) return { columns, rows };
+  if (!columns.some((c) => c.id === filter.columnId)) {
+    throw new Error(`query_table: column "${filter.columnId}" not found in table "${tableId}"`);
+  }
+  const needle = filter.value.toLowerCase();
+  const matched = rows.filter((r) => {
+    const cell = r.cells[filter.columnId] ?? "";
+    const hay = cell.toLowerCase();
+    return filter.op === "equals" ? hay === needle : hay.includes(needle);
+  });
+  return { columns, rows: matched };
+}
+
 /** Build a fresh table block. Caller picks the `id` so it can reference it in the same batch (insert anchor). */
 export function buildTableBlock(id: string, props: TableProps): Block {
   return {

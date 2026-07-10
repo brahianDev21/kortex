@@ -4,7 +4,9 @@
 > **`SPEC.md` and `features/*.feature` are the source of truth.** This file is the fast index; when
 > a decision here feels ambiguous, read the cited SPEC section.
 
-**Status:** greenfield — only `SPEC.md` (v0.2) and Gherkin feature specs exist; no app code yet.
+**Status:** Milestone 0 + Phases 1, 1.5, 2 implemented (`server/` Fastify+Prisma backend, `web/` React
+editor). Phases 3–4 not started. See `PROGRESS.md` for the per-feature state. `SPEC.md` (v0.2) and
+`features/*.feature` remain the source of truth for intended behavior.
 **License:** **AGPL-3.0-or-later (locked)** → every dependency must be AGPL-compatible. Check before adding.
 
 ## Locked stack (SPEC §4/§5.1) — do not propose alternatives

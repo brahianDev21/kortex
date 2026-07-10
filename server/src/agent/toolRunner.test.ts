@@ -5,7 +5,7 @@
 // PageRevision, and usage is logged — with no live model.
 import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
 import { prisma } from "../db.js";
-import { createPage, getPageContent } from "../pageRepo.js";
+import { createPage, getPage, getPageContent } from "../pageRepo.js";
 import { EditController } from "./editController.js";
 import { makeToolRunner, editingTools } from "./toolRunner.js";
 import { ModelGateway } from "../gateway/modelGateway.js";
@@ -164,5 +164,251 @@ describe("create_table schema: anchorId is optional and coerces correctly", () =
     })) as { sent: unknown[] };
     const op = sent[0] as { position: string };
     expect(op.position).toBe("after");
+  });
+});
+
+describe("set_icon: page-row mutation, no PageRevision", () => {
+  it("updates Page.icon and writes zero revisions", async () => {
+    const page = await createPage({ title: "P", content: [] });
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const run = makeToolRunner(ctrl, page.id);
+
+    const out = await run({ id: "i1", name: "set_icon", arguments: { icon: "💡" } } as ToolCall);
+
+    expect(out).toContain('"icon":"💡"');
+    expect((await getPage(page.id))?.icon).toBe("💡");
+    expect(await prisma.pageRevision.count({ where: { pageId: page.id } })).toBe(0);
+  });
+
+  it("rejects an empty / non-string icon with an Error string and writes nothing", async () => {
+    const page = await createPage({ title: "P", content: [] });
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const run = makeToolRunner(ctrl, page.id);
+
+    for (const bad of ["", null, 42, undefined]) {
+      const out = await run({ id: "i1", name: "set_icon", arguments: { icon: bad } } as ToolCall);
+      expect(out).toMatch(/^Error: /);
+    }
+    expect((await getPage(page.id))?.icon).toBeNull();
+    expect(await prisma.pageRevision.count({ where: { pageId: page.id } })).toBe(0);
+  });
+});
+
+describe("link_pages: transactional pageLink insert + guardrails", () => {
+  it("rejects a non-existent target page with an Error string and writes NO revision", async () => {
+    const src = await createPage({ title: "Source", content: [] });
+    const ctrl = new EditController();
+    await ctrl.load(src.id);
+    const run = makeToolRunner(ctrl, src.id);
+
+    const out = await run({
+      id: "lp1",
+      name: "link_pages",
+      arguments: { targetPageId: "no-such-page" },
+    } as ToolCall);
+
+    expect(out).toMatch(/^Error: link_pages: page "no-such-page" not found/);
+    expect(await getPageContent(src.id)).toEqual([]);
+    expect(await prisma.pageRevision.count({ where: { pageId: src.id } })).toBe(0);
+  });
+
+  it("against a valid target inserts exactly one pageLink block and writes exactly one revision", async () => {
+    const src = await createPage({ title: "Source", content: fixture() });
+    const target = await createPage({ title: "Target", content: [] });
+    const ctrl = new EditController({ agentProfileId: "finance" });
+    await ctrl.load(src.id);
+    ctrl.beginTurn();
+    const run = makeToolRunner(ctrl, src.id);
+
+    const out = await run({
+      id: "lp1",
+      name: "link_pages",
+      arguments: { targetPageId: target.id },
+    } as ToolCall);
+
+    expect(out).toContain(`"targetPageId":"${target.id}"`);
+    const next = (await getPageContent(src.id))!;
+    // Exactly one block was added (the two fixture blocks + the link).
+    expect(next).toHaveLength(fixture().length + 1);
+    const link = next.find((b) => b.type === "pageLink");
+    expect(link).toBeDefined();
+    expect(link?.id).toBe(`${target.id}__link`);
+    expect(link?.text).toBe("Target");
+    expect(link?.props).toMatchObject({ pageId: target.id, title: "Target" });
+    // Atomic transaction: exactly one PageRevision written for this page.
+    expect(await prisma.pageRevision.count({ where: { pageId: src.id } })).toBe(1);
+  });
+
+  it("rejects a non-existent non-null anchorId (no revision written)", async () => {
+    // The pageLink block is brand new (no read required), but the anchor must still exist — the
+    // discover/anchor guardrail protects the rest of the document from a typo'd id.
+    const src = await createPage({ title: "Source", content: fixture() });
+    const target = await createPage({ title: "Target", content: [] });
+    const ctrl = new EditController();
+    await ctrl.load(src.id);
+    const run = makeToolRunner(ctrl, src.id);
+
+    const out = await run({
+      id: "lp1",
+      name: "link_pages",
+      arguments: { targetPageId: target.id, anchorId: "no-such-anchor", position: "after" },
+    } as ToolCall);
+
+    expect(out).toMatch(/^Error: anchor block "no-such-anchor" not found/);
+    // Nothing persisted — transaction rejection rolled back the whole batch.
+    expect(await getPageContent(src.id)).toEqual(fixture());
+    expect(await prisma.pageRevision.count({ where: { pageId: src.id } })).toBe(0);
+  });
+});
+
+describe("query_table: read-only filter over a structured table", () => {
+  // Fixture: a two-column table on a page. Used by every query_table test below.
+  const tablePage = async () => {
+    return await createPage({
+      title: "Bills",
+      content: [
+        {
+          id: "t_bills",
+          type: "table",
+          props: {
+            columns: [
+              { id: "c_name", name: "Name" },
+              { id: "c_amount", name: "Amount" },
+            ],
+            rows: [
+              { id: "r1", cells: { c_name: "Rent", c_amount: "1200" } },
+              { id: "r2", cells: { c_name: "Electricity", c_amount: "85" } },
+              { id: "r3", cells: { c_name: "Internet", c_amount: "60" } },
+              { id: "r4", cells: { c_name: "Renter's insurance", c_amount: "15" } },
+            ],
+          },
+        },
+      ],
+    });
+  };
+
+  it("returns all rows when no filter is provided", async () => {
+    const page = await tablePage();
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const run = makeToolRunner(ctrl, page.id);
+
+    const out = await run({
+      id: "q1",
+      name: "query_table",
+      arguments: { tableId: "t_bills" },
+    } as ToolCall);
+
+    const parsed = JSON.parse(out) as { columns: unknown[]; rows: { id: string }[] };
+    expect(parsed.columns).toHaveLength(2);
+    expect(parsed.rows.map((r) => r.id)).toEqual(["r1", "r2", "r3", "r4"]);
+    // Read-only — no revision written.
+    expect(await prisma.pageRevision.count({ where: { pageId: page.id } })).toBe(0);
+  });
+
+  it("filters by equals (case-insensitive)", async () => {
+    const page = await tablePage();
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const run = makeToolRunner(ctrl, page.id);
+
+    const out = await run({
+      id: "q2",
+      name: "query_table",
+      arguments: {
+        tableId: "t_bills",
+        filter: { columnId: "c_name", op: "equals", value: "RENT" },
+      },
+    } as ToolCall);
+
+    const parsed = JSON.parse(out) as { rows: { id: string }[] };
+    expect(parsed.rows.map((r) => r.id)).toEqual(["r1"]);
+  });
+
+  it("filters by contains (case-insensitive substring)", async () => {
+    const page = await tablePage();
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const run = makeToolRunner(ctrl, page.id);
+
+    const out = await run({
+      id: "q3",
+      name: "query_table",
+      arguments: {
+        tableId: "t_bills",
+        filter: { columnId: "c_name", op: "contains", value: "ren" },
+      },
+    } as ToolCall);
+
+    const parsed = JSON.parse(out) as { rows: { id: string }[] };
+    // "Rent" and "Renter's insurance" both contain "ren".
+    expect(parsed.rows.map((r) => r.id).sort()).toEqual(["r1", "r4"]);
+  });
+
+  it("returns an Error string for a missing table block and writes no revision", async () => {
+    const page = await tablePage();
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const run = makeToolRunner(ctrl, page.id);
+
+    const out = await run({
+      id: "q4",
+      name: "query_table",
+      arguments: { tableId: "no_such_table" },
+    } as ToolCall);
+
+    expect(out).toMatch(/^Error: query_table: block "no_such_table" not found/);
+    expect(await prisma.pageRevision.count({ where: { pageId: page.id } })).toBe(0);
+  });
+
+  it("returns an Error string when the target block is not a table", async () => {
+    const page = await createPage({ title: "Mixed", content: fixture() });
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const run = makeToolRunner(ctrl, page.id);
+
+    // `b_02` is an h2 heading in the fixture — not a table.
+    const out = await run({
+      id: "q5",
+      name: "query_table",
+      arguments: { tableId: "b_02" },
+    } as ToolCall);
+
+    expect(out).toMatch(/^Error: query_table: block "b_02" is not a table/);
+    expect(await prisma.pageRevision.count({ where: { pageId: page.id } })).toBe(0);
+  });
+});
+
+describe("least privilege at call time: set_icon / link_pages are NOT in the ephemeral grant", () => {
+  // Mirrors the orchestrator's least-privilege gate (runPageAgentTurn): an agent without the tool in its
+  // `allowed` Set must have the call rejected before dispatch. The harness reproduces the same gate so we
+  // can assert it without spinning up the full orchestrator path.
+  it("rejects set_icon / link_pages when the agent's allowedTools omits them", async () => {
+    const src = await createPage({ title: "Source", content: [] });
+    const target = await createPage({ title: "Target", content: [] });
+    const ctrl = new EditController();
+    await ctrl.load(src.id);
+    const run = makeToolRunner(ctrl, src.id);
+
+    // Ephemeral profile grants only the SPEC-default triplet (orchestrator.ts).
+    const allowed = new Set(["read_block", "apply_edits", "create_subpage"]);
+    const gate = async (call: ToolCall): Promise<string> =>
+      allowed.has(call.name) ? run(call) : `Error: tool "${call.name}" is not in this agent's allowedTools.`;
+
+    const iconOut = await gate({ id: "g1", name: "set_icon", arguments: { icon: "💡" } } as ToolCall);
+    const linkOut = await gate({
+      id: "g2",
+      name: "link_pages",
+      arguments: { targetPageId: target.id },
+    } as ToolCall);
+
+    expect(iconOut).toMatch(/not in this agent's allowedTools/);
+    expect(linkOut).toMatch(/not in this agent's allowedTools/);
+    // Neither tool ran — page is unchanged, no revision.
+    expect((await getPage(src.id))?.icon).toBeNull();
+    expect(await getPageContent(src.id)).toEqual([]);
+    expect(await prisma.pageRevision.count({ where: { pageId: src.id } })).toBe(0);
   });
 });

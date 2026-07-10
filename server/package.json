@@ -13,6 +13,7 @@
     "prisma:generate": "prisma generate",
     "migrate": "prisma migrate deploy",
     "token:reset": "node scripts/resetToken.mjs",
+    "key:rotate": "node --import tsx/esm scripts/rotateKey.mjs",
     "start": "node --import tsx/esm src/index.ts"
   },
   "dependencies": {

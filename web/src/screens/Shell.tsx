@@ -15,6 +15,7 @@ import { AgentChatPanel } from "./AgentChatPanel";
 import { Dashboard } from "./Dashboard";
 import { AgentManager } from "./AgentManager";
 import { ImportNotion } from "./ImportNotion";
+import { WidgetsPanel } from "./WidgetsPanel";
 
 type View =
   | { kind: "home" }
@@ -147,7 +148,12 @@ function HomeChat({
           talking to <Tag>{chat.activeAgent}</Tag>
         </span>
       </header>
-      <AgentChatPanel chat={chat} emptyState={<Welcome model={model} />} />
+      <div className="grid h-full min-h-0 grid-rows-[auto_1fr] overflow-y-auto">
+        {/* Widgets live above the chat on Home (SPEC §8.2). Self-contained: owns its own localStorage
+            state via useWidgets so the master chat below stays untouched. */}
+        <WidgetsPanel />
+        <AgentChatPanel chat={chat} emptyState={<Welcome model={model} />} />
+      </div>
     </div>
   );
 }

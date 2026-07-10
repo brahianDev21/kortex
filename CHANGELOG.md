@@ -4,6 +4,14 @@ All notable changes to Kortex are documented here (auto-appended by the `changel
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
+- 2026-07-10 — changed `CLAUDE.md`
+- 2026-07-10 — changed `web/src/screens/WidgetsPanel.test.tsx`
+- 2026-07-10 — changed `web/src/screens/WidgetsPanel.tsx`
+- 2026-07-10 — changed `server/src/doc/document.ts`
+- 2026-07-10 — changed `server/src/agent/toolRunner.test.ts`
+- 2026-07-10 — changed `server/src/agent/toolRunner.ts`
+- 2026-07-10 — changed `server/package.json`
+- 2026-07-10 — changed `server/scripts/rotateKey.mjs`
 
 ### 2026-07-10 — agents can author empty pages · turns always terminate · backup model · slash commands
 

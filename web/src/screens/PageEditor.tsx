@@ -3,6 +3,11 @@
 // the whole document back (PUT /pages/:id/content writes a `user` revision). Content is bridged to the
 // backend's simplified block model by lib/blocks.ts. The editor is themed from our palette variables, so it
 // repaints with the rest of the chrome.
+//
+// The page-scoped `useAgentChat` is owned HERE (not inside the assistant drawer) so the editor knows when
+// the page agent is mid-turn — SPEC §7.2 requires the user be visibly prevented from silently editing
+// under the agent, which we express as `editable={!locked}` on <BlockNoteView> plus a banner near the
+// title that names the active agent and points the user at the chat to interrupt.
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -23,7 +28,7 @@ import "@blocknote/mantine/style.css";
 import "../blocknote-theme.css";
 import { api, type PageMeta } from "../lib/api";
 import { docToBlockNote, blockNoteToDoc, type BNBlock, type Doc } from "../lib/blocks";
-import { useAgentChat } from "../lib/useAgentChat";
+import { type AgentChat, useAgentChat } from "../lib/useAgentChat";
 import { useInvalidateTree } from "../lib/queries";
 import { Button, Spinner, Tag } from "../ui";
 import { AgentChatPanel } from "./AgentChatPanel";
@@ -79,6 +84,22 @@ export function PageEditor({
     setReloadNonce((n) => n + 1);
   }, [queryClient, page.id]);
 
+  // One chat instance per page, shared between the editor and the assistant drawer (SPEC §7.2). Owning
+  // it up here — not inside the drawer — is what lets `EditorPane` derive `locked = chat.streaming` and
+  // render `editable={!locked}` on <BlockNoteView> with a visible "agent is editing…" affordance. The
+  // WS connection itself is still lazy (AgentStreamClient only opens on `send`/`interrupt`), so this
+  // does not eager-connect just because the user opened a page.
+  const chat = useAgentChat({
+    pageId: page.id,
+    initialAgent: "page agent",
+    onTurnComplete: () => {
+      // The terminal reply may have committed edits on the server; remount the editor so the user
+      // sees them. Triggered regardless of whether the assistant drawer is currently open.
+      void reload();
+    },
+    onPageCreated: () => void invalidateTree(),
+  });
+
   if (contentQ.isLoading) {
     return (
       <div className="grid h-full place-items-center">
@@ -100,6 +121,7 @@ export function PageEditor({
         key={`${page.id}:${reloadNonce}`}
         page={page}
         initialDoc={contentQ.data!}
+        chat={chat}
         onRenamed={onRenamed}
         onOpenHistory={() => setHistoryOpen(true)}
         onOpenAssistant={() => setAssistantOpen(true)}
@@ -109,14 +131,7 @@ export function PageEditor({
       {historyOpen && (
         <RevisionHistory pageId={page.id} onClose={() => setHistoryOpen(false)} onReload={reload} />
       )}
-      {assistantOpen && (
-        <PageAssistant
-          pageId={page.id}
-          onClose={() => setAssistantOpen(false)}
-          onReload={reload}
-          onPageCreated={() => void invalidateTree()}
-        />
-      )}
+      {assistantOpen && <PageAssistant chat={chat} onClose={() => setAssistantOpen(false)} />}
     </>
   );
 }
@@ -124,6 +139,7 @@ export function PageEditor({
 function EditorPane({
   page,
   initialDoc,
+  chat,
   onRenamed,
   onOpenHistory,
   onOpenAssistant,
@@ -132,12 +148,17 @@ function EditorPane({
 }: {
   page: PageMeta;
   initialDoc: Doc;
+  chat: AgentChat;
   onRenamed: () => void;
   onOpenHistory: () => void;
   onOpenAssistant: () => void;
   onOpenPage: NavigateToPage;
   onTreeChanged: () => void;
 }): JSX.Element {
+  // SPEC §7.2 — while the page agent is mid-turn the section is locked read-only for the user. We
+  // derive `locked` from `chat.streaming` so the same signal that drives the assistant's Stop button
+  // also disables the editor and surfaces the "agent is editing…" affordance below.
+  const locked = chat.streaming;
   const initialContent = useMemo(() => {
     const blocks = docToBlockNote(initialDoc);
     return blocks.length ? (blocks as unknown as PartialBlock[]) : undefined;
@@ -207,7 +228,7 @@ function EditorPane({
   return (
     <div className="mx-auto flex h-full max-w-3xl flex-col px-6 py-8">
       <div className="flex items-baseline justify-between gap-4">
-        <TitleField page={page} onRenamed={onRenamed} />
+        <TitleField page={page} onRenamed={onRenamed} disabled={locked} />
         <div className="flex shrink-0 items-center gap-3">
           <SaveBadge state={saveState} />
           <Button variant="ghost" onClick={onOpenAssistant}>
@@ -218,9 +239,18 @@ function EditorPane({
           </Button>
         </div>
       </div>
+      {locked && <LockBanner activeAgent={chat.activeAgent} onOpenAssistant={onOpenAssistant} />}
       <div className="-mx-2 mt-4 flex-1">
-        {/* The default slash menu is replaced so we can append "New subpage" to it. */}
-        <BlockNoteView editor={editor} theme={EDITOR_THEME} onChange={scheduleSave} slashMenu={false}>
+        {/* The default slash menu is replaced so we can append "New subpage" to it.
+            `editable={!locked}` honours SPEC §7.2: the section is read-only while the page agent is
+            mid-turn, so the user can't silently type over edits the agent is committing. */}
+        <BlockNoteView
+          editor={editor}
+          theme={EDITOR_THEME}
+          editable={!locked}
+          onChange={scheduleSave}
+          slashMenu={false}
+        >
           <SuggestionMenuController
             triggerCharacter="/"
             getItems={async (query) =>
@@ -245,7 +275,16 @@ function EditorPane({
   );
 }
 
-function TitleField({ page, onRenamed }: { page: PageMeta; onRenamed: () => void }): JSX.Element {
+function TitleField({
+  page,
+  onRenamed,
+  disabled,
+}: {
+  page: PageMeta;
+  onRenamed: () => void;
+  /** While the agent is editing, the title input is also read-only — same lock as the body. */
+  disabled?: boolean;
+}): JSX.Element {
   async function commit(e: React.FocusEvent<HTMLInputElement> | React.KeyboardEvent<HTMLInputElement>): Promise<void> {
     const value = (e.target as HTMLInputElement).value.trim();
     if (value && value !== page.title) {
@@ -260,9 +299,40 @@ function TitleField({ page, onRenamed }: { page: PageMeta; onRenamed: () => void
       onKeyDown={(e) => {
         if (e.key === "Enter") (e.target as HTMLInputElement).blur();
       }}
+      readOnly={disabled}
       aria-label="Page title"
-      className="w-full bg-transparent font-display text-2xl font-semibold tracking-tight text-text focus:outline-none"
+      className="w-full bg-transparent font-display text-2xl font-semibold tracking-tight text-text focus:outline-none disabled:cursor-not-allowed disabled:opacity-70"
     />
+  );
+}
+
+/**
+ * Visible "an agent is editing this page" affordance (SPEC §7.2). Rendered only while `chat.streaming`
+ * is true; points the user at the assistant drawer (or the Stop button once it's open) so they know how
+ * to interrupt. Uses the same Tag + muted/faint atoms and palette vars as the rest of the chrome.
+ */
+function LockBanner({
+  activeAgent,
+  onOpenAssistant,
+}: {
+  activeAgent: string;
+  onOpenAssistant: () => void;
+}): JSX.Element {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="mt-4 flex items-center justify-between gap-3 rounded-md border border-border bg-surface-2 px-3 py-2 text-sm text-muted"
+    >
+      <span className="flex items-center gap-2">
+        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" aria-hidden="true" />
+        <Tag>{activeAgent}</Tag>
+        <span>is editing this page — send a message to interrupt</span>
+      </span>
+      <Button variant="ghost" onClick={onOpenAssistant}>
+        Open assistant
+      </Button>
+    </div>
   );
 }
 
@@ -275,30 +345,12 @@ function SaveBadge({ state }: { state: SaveState }): JSX.Element | null {
   );
 }
 
-// Per-page agent assistant drawer (SPEC §7.2). Routes the chat through `useAgentChat({ pageId })` so the
-// backend binds the turn to this page's profile; the page reloads on terminal `reply` so any edits the
-// agent committed become visible in the editor. Mirrors RevisionHistory's shell so History and Assistant
+// Per-page agent assistant drawer (SPEC §7.2). The chat instance is owned by the parent `PageEditor`
+// (so the editor can derive its locked/editable state from the same hook), and is passed in here — the
+// drawer is purely presentation now. The page reloads on terminal `reply` so any edits the agent
+// committed become visible in the editor. Mirrors RevisionHistory's shell so History and Assistant
 // feel like siblings.
-function PageAssistant({
-  pageId,
-  onClose,
-  onReload,
-  onPageCreated,
-}: {
-  pageId: string;
-  onClose: () => void;
-  onReload: () => Promise<void>;
-  onPageCreated: () => void;
-}): JSX.Element {
-  const chat = useAgentChat({
-    pageId,
-    initialAgent: "page agent",
-    onTurnComplete: () => {
-      void onReload();
-    },
-    onPageCreated,
-  });
-
+function PageAssistant({ chat, onClose }: { chat: AgentChat; onClose: () => void }): JSX.Element {
   return (
     <div className="fixed inset-0 z-40 flex justify-end">
       {/* Backdrop — click to dismiss. */}

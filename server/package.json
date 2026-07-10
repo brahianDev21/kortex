@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "prisma:generate": "prisma generate",
     "migrate": "prisma migrate deploy",
+    "token:reset": "node scripts/resetToken.mjs",
     "start": "node --import tsx/esm src/index.ts"
   },
   "dependencies": {

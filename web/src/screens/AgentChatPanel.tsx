@@ -17,7 +17,7 @@ export function AgentChatPanel({
   emptyState?: React.ReactNode;
   placeholder?: string;
 }): JSX.Element {
-  const { turns, confirmations, streaming, send, interrupt, resolve } = chat;
+  const { turns, confirmations, streaming, send, interrupt, resolve, clearSession } = chat;
   const [draft, setDraft] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -77,11 +77,23 @@ export function AgentChatPanel({
             </Button>
           )}
         </div>
-        <p className="mx-auto mt-2 max-w-2xl px-1 font-mono text-[0.7rem] text-faint">
-          {pending.length > 0
-            ? `${pending.length} action${pending.length > 1 ? "s" : ""} awaiting your confirmation`
-            : "Enter to send · Shift+Enter for a new line"}
-        </p>
+        <div className="mx-auto mt-2 flex max-w-2xl items-center justify-between px-1">
+          <p className="font-mono text-[0.7rem] text-faint">
+            {pending.length > 0
+              ? `${pending.length} action${pending.length > 1 ? "s" : ""} awaiting your confirmation`
+              : "Enter to send · Shift+Enter for a new line"}
+          </p>
+          {turns.length > 0 && (
+            <button
+              type="button"
+              onClick={clearSession}
+              disabled={streaming}
+              className="font-mono text-[0.7rem] text-faint hover:text-muted disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              New chat
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

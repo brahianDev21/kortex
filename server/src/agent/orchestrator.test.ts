@@ -183,6 +183,58 @@ describe("AgentOrchestrator (master-agent-chat)", () => {
     expect(page?.parentId).toBe(parent.id);
   });
 
+  it("replays prior session messages so a follow-up turn has real context", async () => {
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [textTurn("I can help with that."), textTurn("Continuing now.")],
+    });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const first = await orch.handleUserMessage({ text: "start a task" });
+    await orch.handleUserMessage({ text: "continue with the task", sessionId: first.sessionId });
+
+    // The second call's messages must include the FIRST turn's user + assistant content, not just the
+    // bare [system, current-user] pair the orchestrator used to send.
+    const secondMessages = provider.seenMessages[1] ?? [];
+    const roles = secondMessages.map((m) => m.role);
+    expect(roles).toEqual(["system", "user", "assistant", "user"]);
+    expect(secondMessages[1]?.content).toBe("start a task");
+    expect(secondMessages[2]?.content).toBe("I can help with that.");
+    expect(secondMessages[3]?.content).toBe("continue with the task");
+  });
+
+  it("page agent creates a subpage via create_subpage, auto-owned by itself", async () => {
+    const finance = await createAgentProfile({
+      name: "Finance",
+      allowedTools: ["read_block", "apply_edits", "create_subpage"],
+    });
+    const page = await createPage({ title: "Finance", content: financeDoc(), agentProfileId: finance.id });
+
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [
+        toolTurn({ id: "p1", name: "create_subpage", arguments: { title: "Q1 budget" } }),
+        textTurn('Created "Q1 budget" under Finance.'),
+      ],
+    });
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const result = await orch.handleUserMessage(
+      { pageId: page.id, text: "create a subpage for Q1 budget" },
+      (e) => events.push(e as { type: string })
+    );
+
+    expect(result.reply).toBe('Created "Q1 budget" under Finance.');
+    const sub = await prisma.page.findFirst({ where: { title: "Q1 budget" } });
+    expect(sub).not.toBeNull();
+    expect(sub?.parentId).toBe(page.id);
+    // Ownership auto-resolves to the creating agent — no ambiguity dialog for a self-created subpage.
+    expect(sub?.agentProfileId).toBe(finance.id);
+    const created = events.find((e) => e.type === "page_created");
+    expect(created?.pageId).toBe(sub?.id);
+  });
+
   it("is reactive: with no user message, no model call and no usage happen", async () => {
     const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("should not run")] });
     // eslint-disable-next-line @typescript-eslint/no-unused-vars

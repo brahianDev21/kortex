@@ -1,9 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The Home master-agent chat, wired to the streaming WebSocket (SPEC §7.2). Owns the transcript, assembles
 // live text deltas into the in-flight agent bubble, tracks confirmation-gated proposals, and exposes
-// send/interrupt/resolve. Chat history is intentionally ephemeral (per-mount) — no persistence in v1.
+// send/interrupt/resolve. The visible transcript is per-mount (not rehydrated from history), but the
+// server-side `sessionId` is persisted to localStorage so a reload/remount keeps talking to the same
+// session — the orchestrator replays that session's prior messages into the model's context, so a
+// follow-up like "continue with the task" still means something after a reload.
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import { AgentStreamClient, type ConfirmDecision, type ServerFrame } from "./agentStream";
+
+/** One session per chat scope (a page, or "master" for Home) so switching pages doesn't cross-talk. */
+function sessionStorageKey(pageId?: string | null): string {
+  return `kortex.chatSession.${pageId ?? "master"}`;
+}
+
+function readStoredSession(pageId?: string | null): string | null {
+  try {
+    return localStorage.getItem(sessionStorageKey(pageId));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSession(pageId: string | null | undefined, sessionId: string | null): void {
+  try {
+    const key = sessionStorageKey(pageId);
+    if (sessionId) localStorage.setItem(key, sessionId);
+    else localStorage.removeItem(key);
+  } catch {
+    // localStorage can throw (private browsing, quota) — session continuity is a nicety, not critical.
+  }
+}
 
 export type Role = "you" | "agent" | "system";
 
@@ -54,7 +80,8 @@ export const INITIAL_CHAT: ChatState = {
 export type Action =
   | { kind: "user_send"; text: string }
   | { kind: "frame"; frame: ServerFrame }
-  | { kind: "confirm_local"; id: string; decision: ConfirmDecision };
+  | { kind: "confirm_local"; id: string; decision: ConfirmDecision }
+  | { kind: "reset"; activeAgent: string };
 
 function pushTurn(state: ChatState, turn: Omit<Turn, "id">): ChatState {
   return { ...state, turns: [...state.turns, { ...turn, id: state.nextId }], nextId: state.nextId + 1 };
@@ -81,6 +108,10 @@ function endStream(state: ChatState): ChatState {
 
 export function chatReducer(state: ChatState, action: Action): ChatState {
   switch (action.kind) {
+    case "reset":
+      // "New chat": drop the transcript and session id so the next send starts a fresh server session.
+      return { ...INITIAL_CHAT, activeAgent: action.activeAgent };
+
     case "user_send": {
       // Push the user's turn, then open a fresh empty agent bubble to stream into.
       const withUser = pushTurn(state, { role: "you", text: action.text });
@@ -224,14 +255,16 @@ export interface AgentChat {
   send: (text: string) => void;
   interrupt: () => void;
   resolve: (id: string, decision: ConfirmDecision) => void;
+  /** Start a fresh session: clears the transcript and the persisted session id ("New chat"). */
+  clearSession: () => void;
 }
 
 export function useAgentChat(options?: AgentChatOptions): AgentChat {
-  const [state, dispatch] = useReducer(
-    chatReducer,
-    INITIAL_CHAT,
-    (init) => ({ ...init, activeAgent: options?.initialAgent ?? init.activeAgent })
-  );
+  const [state, dispatch] = useReducer(chatReducer, INITIAL_CHAT, (init) => ({
+    ...init,
+    activeAgent: options?.initialAgent ?? init.activeAgent,
+    sessionId: readStoredSession(options?.pageId),
+  }));
   const clientRef = useRef<AgentStreamClient | null>(null);
   // Mirror sessionId in a ref so `send` stays a stable callback without re-subscribing the socket.
   const sessionRef = useRef<string | null>(null);
@@ -243,8 +276,9 @@ export function useAgentChat(options?: AgentChatOptions): AgentChat {
   if (clientRef.current === null) {
     clientRef.current = new AgentStreamClient((frame) => {
       dispatch({ kind: "frame", frame });
-      if (frame.type === "reply" && optionsRef.current?.pageId) {
-        optionsRef.current.onTurnComplete?.();
+      if (frame.type === "reply") {
+        writeStoredSession(optionsRef.current?.pageId, frame.sessionId);
+        if (optionsRef.current?.pageId) optionsRef.current.onTurnComplete?.();
       }
       if (frame.type === "page_created") {
         optionsRef.current?.onPageCreated?.();
@@ -278,6 +312,11 @@ export function useAgentChat(options?: AgentChatOptions): AgentChat {
     clientRef.current?.confirm(id, decision);
   }, []);
 
+  const clearSession = useCallback(() => {
+    writeStoredSession(optionsRef.current?.pageId, null);
+    dispatch({ kind: "reset", activeAgent: optionsRef.current?.initialAgent ?? INITIAL_CHAT.activeAgent });
+  }, []);
+
   return {
     turns: state.turns,
     confirmations: state.confirmations,
@@ -286,5 +325,6 @@ export function useAgentChat(options?: AgentChatOptions): AgentChat {
     send,
     interrupt,
     resolve,
+    clearSession,
   };
 }

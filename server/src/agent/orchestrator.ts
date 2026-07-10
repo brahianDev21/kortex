@@ -16,9 +16,9 @@ import {
   MASTER_AGENT_ID,
 } from "./agentConfig.js";
 import { getPage, createPage } from "../pageRepo.js";
-import { createSubpage } from "../pageOwnership.js";
+import { createSubpage, resolveOwnership } from "../pageOwnership.js";
 import { getAgentProfile, type AgentProfileView } from "../agentProfileRepo.js";
-import { ensureSession, addMessage } from "../chatRepo.js";
+import { ensureSession, addMessage, listMessages } from "../chatRepo.js";
 import { isDestructive } from "./destructiveTools.js";
 import { createPending } from "../confirmationRepo.js";
 
@@ -67,6 +67,25 @@ interface TurnContext {
   onEvent?: (e: OrchestratorEvent) => void;
   /** Interrupt signal threaded to the gateway loop; abort halts the turn cleanly (SPEC §7.2). */
   signal?: AbortSignal;
+  /**
+   * The session's prior turns (already includes the current user message, persisted just before this
+   * is loaded) — replayed as real conversational context so a follow-up like "continue with the task"
+   * means something to the model, instead of every turn starting from a blank slate.
+   */
+  history: ChatMessage[];
+}
+
+/**
+ * `[system, ...history]`, with `text` appended as a trailing user message only if it isn't already the
+ * tail of history. History's last entry is normally the current turn's raw user text (§ handleUserMessage
+ * fetches it right after persisting that message) — but a master → page handoff calls this with a
+ * synthesized `instruction` that can differ from the raw text, and that instruction was never itself
+ * persisted, so it needs to be added explicitly or the page agent never sees what it's being asked to do.
+ */
+function buildMessages(systemPrompt: string, ctx: TurnContext, text: string): ChatMessage[] {
+  const lastUser = [...ctx.history].reverse().find((m) => m.role === "user");
+  const trailing: ChatMessage[] = lastUser?.content === text ? [] : [{ role: "user", content: text }];
+  return [{ role: "system", content: systemPrompt }, ...ctx.history, ...trailing];
 }
 
 /** Default grant for a page that has no explicit AgentProfile — full read/edit, labelled by page title. */
@@ -76,7 +95,7 @@ function ephemeralProfile(pageId: string, title: string): AgentProfileView {
     id: `page:${pageId}`,
     name: title,
     systemPrompt: null,
-    allowedTools: ["read_block", "apply_edits"],
+    allowedTools: ["read_block", "apply_edits", "create_subpage"],
     model: null,
     role: null,
     rules: null,
@@ -103,8 +122,14 @@ export class AgentOrchestrator {
   ): Promise<HandleResult> {
     const session = await ensureSession(input.sessionId, input.pageId);
     await addMessage({ sessionId: session.id, role: "user", content: input.text });
+    // Fetched AFTER persisting the user's message, so its last entry is already this turn's message —
+    // callers build `messages` as `[system, ...history]` with no separate trailing user message needed.
+    const history: ChatMessage[] = (await listMessages(session.id)).map((m) => ({
+      role: m.role as ChatMessage["role"],
+      content: m.content,
+    }));
 
-    const ctx: TurnContext = { sessionId: session.id, audit: [], pending: [], onEvent, signal };
+    const ctx: TurnContext = { sessionId: session.id, audit: [], pending: [], onEvent, signal, history };
     const outcome = input.pageId
       ? await this.runPageAgentTurn(input.pageId, input.text, ctx)
       : await this.runMasterTurn(input.text, ctx);
@@ -162,10 +187,7 @@ export class AgentOrchestrator {
       return sub.reply || "done";
     };
 
-    const messages: ChatMessage[] = [
-      { role: "system", content: config.systemPrompt },
-      { role: "user", content: text },
-    ];
+    const messages = buildMessages(config.systemPrompt, ctx, text);
     const result = await this.gateway.runTurn(
       {
         model: config.model,
@@ -210,10 +232,7 @@ export class AgentOrchestrator {
     ctx.signal?.addEventListener("abort", () => ctrl.interrupt(), { once: true });
 
     const config = await buildPageAgentConfig(page, profile, ctrl.getDoc());
-    const messages: ChatMessage[] = [
-      { role: "system", content: config.systemPrompt },
-      { role: "user", content: text },
-    ];
+    const messages = buildMessages(config.systemPrompt, ctx, text);
 
     const allowed = new Set(config.tools.map((t) => t.name));
     const runTool = makeToolRunner(ctrl, pageId);
@@ -223,28 +242,44 @@ export class AgentOrchestrator {
       if (!allowed.has(call.name)) {
         return `Error: tool "${call.name}" is not in this agent's allowedTools.`;
       }
-      // 2. Confirmation gate (SPEC §11.2): a destructive tool is PROPOSED, never executed inline. The
-      //    user commits it via POST /confirmations/:id.
-      if (isDestructive(call.name)) {
-        const pending = await createPending({
-          sessionId: ctx.sessionId,
-          tool: call.name,
-          args: call.arguments,
-        });
-        ctx.pending.push({ id: pending.id, tool: call.name, args: call.arguments });
-        // Surface the proposal live so the client can prompt for confirm/decline in-chat (SPEC §11.2).
-        ctx.onEvent?.({
-          type: "confirmation_requested",
-          id: pending.id,
-          tool: call.name,
-          args: call.arguments,
-        });
-        return (
-          `Proposed "${call.name}" (confirmationId=${pending.id}). NOT executed — awaiting the ` +
-          "user's confirmation."
-        );
+      try {
+        // 2. Confirmation gate (SPEC §11.2): a destructive tool is PROPOSED, never executed inline. The
+        //    user commits it via POST /confirmations/:id.
+        if (isDestructive(call.name)) {
+          const pending = await createPending({
+            sessionId: ctx.sessionId,
+            tool: call.name,
+            args: call.arguments,
+          });
+          ctx.pending.push({ id: pending.id, tool: call.name, args: call.arguments });
+          // Surface the proposal live so the client can prompt for confirm/decline in-chat (SPEC §11.2).
+          ctx.onEvent?.({
+            type: "confirmation_requested",
+            id: pending.id,
+            tool: call.name,
+            args: call.arguments,
+          });
+          return (
+            `Proposed "${call.name}" (confirmationId=${pending.id}). NOT executed — awaiting the ` +
+            "user's confirmation."
+          );
+        }
+        // 3. A page-scoped tree op: create a subpage under this page, owned by this same agent by
+        //    default (this agent IS the natural parent-owner, unlike master's arbitrary-parent case in
+        //    runMasterTurn, so there is no ambiguity to ask the user about).
+        if (call.name === "create_subpage") {
+          const title = String(call.arguments.title ?? "Untitled");
+          const created = await createSubpage({ title, parentId: pageId });
+          if (created.ownershipQuestion) {
+            await resolveOwnership(created.page.id, "parent");
+          }
+          ctx.onEvent?.({ type: "page_created", pageId: created.page.id, title: created.page.title });
+          return `Created subpage "${created.page.title}" (id=${created.page.id}).`;
+        }
+        return await runTool(call);
+      } catch (err) {
+        return `Error: ${(err as Error).message}`;
       }
-      return runTool(call);
     };
 
     const result = await this.gateway.runTurn(

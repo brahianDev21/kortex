@@ -117,6 +117,17 @@ export const editingTools: ToolDef[] = [
       required: ["tableId", "rowId", "columnId", "value"],
     },
   },
+  {
+    name: "create_subpage",
+    description:
+      "Create a new page nested under this page. Dispatched by the orchestrator, not this runner — " +
+      "listed here only so it's part of the least-privilege toolset and the AgentManager tool catalogue.",
+    parameters: {
+      type: "object",
+      properties: { title: { type: "string", description: "The new subpage's title." } },
+      required: ["title"],
+    },
+  },
 ];
 
 export function makeToolRunner(

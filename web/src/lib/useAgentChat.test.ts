@@ -34,9 +34,9 @@ vi.mock("./agentStream", () => ({
   AgentStreamClient: mockClient.FakeAgentStreamClient,
 }));
 
-const replyFrame = (): ServerFrame => ({
+const replyFrame = (sessionId = "s"): ServerFrame => ({
   type: "reply",
-  sessionId: "s",
+  sessionId,
   reply: "done",
   activeAgent: "master agent",
   routedTo: null,
@@ -178,6 +178,7 @@ describe("chatReducer", () => {
 describe("useAgentChat (page-scoped)", () => {
   beforeEach(() => {
     mockClient.sent.length = 0;
+    localStorage.clear();
   });
 
   it("includes pageId in the user_message frame sent to the stream", () => {
@@ -220,5 +221,61 @@ describe("useAgentChat (page-scoped)", () => {
       });
       expect(spy).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe("useAgentChat session persistence", () => {
+  beforeEach(() => {
+    mockClient.sent.length = 0;
+    localStorage.clear();
+  });
+
+  it("persists the session id to localStorage on a terminal reply, scoped by pageId", () => {
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("hi");
+      const cb = mockClient.getOnFrame();
+      if (!cb) throw new Error("AgentStreamClient was not constructed");
+      cb(replyFrame("sess-42"));
+    });
+    expect(localStorage.getItem("kortex.chatSession.p1")).toBe("sess-42");
+  });
+
+  it("seeds sessionId from localStorage on mount, scoped per page (master uses its own key)", () => {
+    localStorage.setItem("kortex.chatSession.p1", "sess-existing");
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("continue");
+    });
+    expect(mockClient.sent[0]).toMatchObject({ sessionId: "sess-existing" });
+
+    localStorage.setItem("kortex.chatSession.master", "sess-master");
+    const home = renderHook(() => useAgentChat());
+    act(() => {
+      home.result.current.send("hi");
+    });
+    expect(mockClient.sent[1]).toMatchObject({ sessionId: "sess-master" });
+  });
+
+  it("clearSession resets the transcript and drops the stored session id", () => {
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("hi");
+      const cb = mockClient.getOnFrame();
+      if (!cb) throw new Error("AgentStreamClient was not constructed");
+      cb(replyFrame("sess-42"));
+    });
+    expect(result.current.turns.length).toBeGreaterThan(0);
+
+    act(() => {
+      result.current.clearSession();
+    });
+    expect(result.current.turns).toHaveLength(0);
+    expect(localStorage.getItem("kortex.chatSession.p1")).toBeNull();
+
+    act(() => {
+      result.current.send("fresh start");
+    });
+    expect(mockClient.sent.at(-1)).toMatchObject({ sessionId: null });
   });
 });

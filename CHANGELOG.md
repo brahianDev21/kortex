@@ -4,6 +4,8 @@ All notable changes to Kortex are documented here (auto-appended by the `changel
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
+- 2026-07-10 — changed `server/src/agent/toolRunner.ts`
+- 2026-07-10 — changed `server/src/gateway/openRouterProvider.ts`
 - 2026-07-10 — changed `web/src/screens/Shell.tsx`
 - 2026-07-10 — changed `web/src/lib/useAgentChat.ts`
 - 2026-07-10 — changed `web/src/lib/agentStream.ts`

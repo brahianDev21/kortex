@@ -27,6 +27,7 @@ export type ServerFrame =
   | { type: "usage"; tokensIn: number; tokensOut: number; costUsd: number }
   | { type: "done"; finishReason: string }
   | { type: "agent_switch"; label: string; pageId: string }
+  | { type: "page_created"; pageId: string; title: string }
   | { type: "confirmation_requested"; id: string; tool: string; args: Record<string, unknown> }
   | {
       type: "reply";

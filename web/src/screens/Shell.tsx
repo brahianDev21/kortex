@@ -60,7 +60,9 @@ export function Shell({ status }: { status: OnboardingStatus }): JSX.Element {
       </aside>
 
       <main className="min-h-0">
-        {view.kind === "home" && <HomeChat model={status.defaultModel} />}
+        {view.kind === "home" && (
+          <HomeChat model={status.defaultModel} onPageCreated={() => void invalidateTree()} />
+        )}
         {view.kind === "dashboard" && <Dashboard onOpenAgents={() => setView({ kind: "agents" })} />}
         {view.kind === "agents" && <AgentManager />}
         {view.kind === "import" && <ImportNotion onDone={() => setView({ kind: "home" })} />}
@@ -125,8 +127,14 @@ function findNode(tree: PageNode[], id: string): PageMeta | null {
 // The chat transcript + composer are delegated to AgentChatPanel; Home only owns the header strip and
 // the empty-state welcome copy.
 
-function HomeChat({ model }: { model: string | null }): JSX.Element {
-  const chat = useAgentChat();
+function HomeChat({
+  model,
+  onPageCreated,
+}: {
+  model: string | null;
+  onPageCreated: () => void;
+}): JSX.Element {
+  const chat = useAgentChat({ onPageCreated });
   return (
     <div className="grid h-full grid-rows-[auto_1fr]">
       <header className="themed flex items-center justify-between border-b border-border px-6 py-4">

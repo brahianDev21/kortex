@@ -144,6 +144,11 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
           };
         }
 
+        case "page_created": {
+          // Note the creation inline; the tree refresh itself is handled by the host via onPageCreated.
+          return pushTurn(state, { role: "system", text: `created page "${f.title}"` });
+        }
+
         case "confirmation_requested": {
           // A proposal does not end the turn — the model keeps going while the user decides.
           if (state.confirmations.some((c) => c.id === f.id)) return state;
@@ -205,6 +210,8 @@ export interface AgentChatOptions {
   pageId?: string | null;
   /** Fires once per terminal `reply` frame when `pageId` is truthy. Useful for reloading page state. */
   onTurnComplete?: () => void;
+  /** Fires whenever the master agent creates a page — the host should refresh its tree query. */
+  onPageCreated?: () => void;
   /** Override the initial active agent label (defaults to `INITIAL_CHAT.activeAgent`). */
   initialAgent?: string;
 }
@@ -238,6 +245,9 @@ export function useAgentChat(options?: AgentChatOptions): AgentChat {
       dispatch({ kind: "frame", frame });
       if (frame.type === "reply" && optionsRef.current?.pageId) {
         optionsRef.current.onTurnComplete?.();
+      }
+      if (frame.type === "page_created") {
+        optionsRef.current?.onPageCreated?.();
       }
     });
   }

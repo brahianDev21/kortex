@@ -21,6 +21,11 @@ Feature: Master agent chat and routing
     Then the master agent invokes the Finance agent
     And the Finance agent performs the edit on the "Finance" page
 
+  Scenario: The master agent creates a new page
+    When I ask the master agent to "create a page called gym"
+    Then a new page titled "gym" exists at the top level of the page tree
+    And the master agent's reply confirms the page was created
+
   Scenario: The floating assistant labels which agent is active
     Given I have opened the page "Finance"
     When I expand the floating assistant

@@ -59,6 +59,22 @@ export const routeToPageTool: ToolDef = {
   },
 };
 
+/** The master's page-creation tool — a tree-wide op, so only the master (not page agents) gets it (SPEC §7.1). */
+export const createPageTool: ToolDef = {
+  name: "create_page",
+  description:
+    "Create a new page in the workspace. Omit parentId to create a top-level page; pass an existing " +
+    "page's id as parentId to create it as a subpage.",
+  parameters: {
+    type: "object",
+    properties: {
+      title: { type: "string", description: "The new page's title." },
+      parentId: { type: "string", description: "Optional id of the page to nest this under." },
+    },
+    required: ["title"],
+  },
+};
+
 async function getDefaultModel(): Promise<string> {
   const ws = await prisma.workspace.findFirst();
   return ws?.defaultModel ?? FALLBACK_MODEL;
@@ -105,13 +121,15 @@ export async function buildMasterConfig(): Promise<AgentConfig> {
   const systemPrompt =
     'You are the Kortex master agent on the main page. You answer general questions directly and, when ' +
     'the user asks to view or change the contents of a page, you route the request to that page\'s ' +
-    'agent with the route_to_page tool. Do not attempt to edit pages yourself.\n\n' +
+    'agent with the route_to_page tool. You can also create new pages with the create_page tool ' +
+    '(top-level, or as a subpage by passing parentId). Do not attempt to edit page contents yourself — ' +
+    'that is the owning page agent\'s job.\n\n' +
     'Available pages (id → title → owning agent):\n' +
     pageList;
 
   return {
     systemPrompt,
-    tools: [routeToPageTool],
+    tools: [routeToPageTool, createPageTool],
     model,
     agentProfileId: MASTER_AGENT_ID,
     label: "master agent",

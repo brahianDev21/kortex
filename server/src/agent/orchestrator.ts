@@ -15,7 +15,8 @@ import {
   activeAgentLabel,
   MASTER_AGENT_ID,
 } from "./agentConfig.js";
-import { getPage } from "../pageRepo.js";
+import { getPage, createPage } from "../pageRepo.js";
+import { createSubpage } from "../pageOwnership.js";
 import { getAgentProfile, type AgentProfileView } from "../agentProfileRepo.js";
 import { ensureSession, addMessage } from "../chatRepo.js";
 import { isDestructive } from "./destructiveTools.js";
@@ -25,7 +26,8 @@ import { createPending } from "../confirmationRepo.js";
 export type OrchestratorEvent =
   | StreamEvent
   | { type: "agent_switch"; label: string; pageId: string }
-  | { type: "confirmation_requested"; id: string; tool: string; args: Record<string, unknown> };
+  | { type: "confirmation_requested"; id: string; tool: string; args: Record<string, unknown> }
+  | { type: "page_created"; pageId: string; title: string };
 
 /** A destructive action the model proposed this turn — surfaced to the user to confirm/decline (§11.2). */
 export interface PendingConfirmation {
@@ -133,6 +135,24 @@ export class AgentOrchestrator {
     let routedTo: string | null = null;
 
     const toolRunner = async (call: ToolCall): Promise<string> => {
+      if (call.name === "create_page") {
+        const title = String(call.arguments.title ?? "Untitled");
+        const parentId = call.arguments.parentId != null ? String(call.arguments.parentId) : undefined;
+        let page;
+        let ownershipUndecided = false;
+        if (parentId) {
+          const created = await createSubpage({ title, parentId });
+          page = created.page;
+          ownershipUndecided = created.ownershipQuestion !== null;
+        } else {
+          page = await createPage({ title });
+        }
+        ctx.onEvent?.({ type: "page_created", pageId: page.id, title: page.title });
+        return ownershipUndecided
+          ? `Created page "${page.title}" (id=${page.id}). Its ownership is undecided — the user can ` +
+              "resolve it from the page tree."
+          : `Created page "${page.title}" (id=${page.id}).`;
+      }
       if (call.name !== "route_to_page") return `Error: unknown tool "${call.name}"`;
       const pageId = String(call.arguments.pageId);
       const instruction = String(call.arguments.instruction ?? text);

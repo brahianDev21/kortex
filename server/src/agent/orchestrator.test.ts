@@ -136,6 +136,53 @@ describe("AgentOrchestrator (master-agent-chat)", () => {
     expect(await activeAgentLabel(null)).toBe("master agent");
   });
 
+  it("master creates a top-level page via create_page and emits page_created", async () => {
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [
+        toolTurn({ id: "m1", name: "create_page", arguments: { title: "gym" } }),
+        textTurn('Created the "gym" page.'),
+      ],
+    });
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const result = await orch.handleUserMessage({ text: 'create a page called "gym"' }, (e) =>
+      events.push(e as { type: string })
+    );
+
+    expect(result.reply).toBe('Created the "gym" page.');
+    const page = await prisma.page.findFirst({ where: { title: "gym" } });
+    expect(page).not.toBeNull();
+    expect(page?.parentId).toBeNull();
+    const created = events.find((e) => e.type === "page_created");
+    expect(created).toBeDefined();
+    expect(created?.pageId).toBe(page?.id);
+    expect(created?.title).toBe("gym");
+  });
+
+  it("master creates a subpage via create_page when parentId is given", async () => {
+    const parent = await createPage({ title: "Fitness" });
+
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [
+        toolTurn({
+          id: "m1",
+          name: "create_page",
+          arguments: { title: "gym", parentId: parent.id },
+        }),
+        textTurn('Created "gym" under "Fitness".'),
+      ],
+    });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    await orch.handleUserMessage({ text: 'create "gym" under Fitness' });
+
+    const page = await prisma.page.findFirst({ where: { title: "gym" } });
+    expect(page?.parentId).toBe(parent.id);
+  });
+
   it("is reactive: with no user message, no model call and no usage happen", async () => {
     const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("should not run")] });
     // eslint-disable-next-line @typescript-eslint/no-unused-vars

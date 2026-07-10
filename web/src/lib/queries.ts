@@ -49,6 +49,23 @@ export function useSetDefaultModel() {
 }
 
 /**
+ * Change the workspace's fallback model. Pass `null` to CLEAR it (the server treats the explicit
+ * null as "set to null", distinct from omitting the key). Same invalidation pattern as the default
+ * model — usage aggregates reflect the model that actually ran, so swapping the fallback doesn't
+ * touch spend, but keep the cached `status` honest for everywhere else.
+ */
+export function useSetFallbackModel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (fallbackModel: string | null) => api.setFallbackModel(fallbackModel),
+    onSuccess: (status) => {
+      queryClient.setQueryData(["status"], status);
+      void queryClient.invalidateQueries({ queryKey: ["status"] });
+    },
+  });
+}
+
+/**
  * Rotate/replace the OpenRouter API key from the dashboard. Same invalidation pattern as
  * `useSetDefaultModel` — the status query holds `hasModelKey`, and a fresh key changes nothing about
  * usage totals but invalidating it keeps the cached data honest.

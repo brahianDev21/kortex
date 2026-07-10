@@ -22,12 +22,16 @@ import { ensureSession, addMessage, listMessages } from "../chatRepo.js";
 import { isDestructive } from "./destructiveTools.js";
 import { createPending } from "../confirmationRepo.js";
 
-/** Streamed to the WS transport: gateway events plus a marker when the master hands off to a page agent. */
+/** Streamed to the WS transport: gateway events plus a marker when the master hands off to a page agent.
+ *  The `session` frame fires at the very start of every turn — before any model call — so an errored or
+ *  interrupted turn still leaves the client with a session id it can continue from (the terminal `reply`
+ *  may never arrive, but the server still has to know which session this turn belongs to). */
 export type OrchestratorEvent =
   | StreamEvent
   | { type: "agent_switch"; label: string; pageId: string }
   | { type: "confirmation_requested"; id: string; tool: string; args: Record<string, unknown> }
-  | { type: "page_created"; pageId: string; title: string };
+  | { type: "page_created"; pageId: string; title: string }
+  | { type: "session"; sessionId: string };
 
 /** A destructive action the model proposed this turn — surfaced to the user to confirm/decline (§11.2). */
 export interface PendingConfirmation {
@@ -47,6 +51,8 @@ export interface HandleResult {
   pendingConfirmations: PendingConfirmation[];
   /** True when the user interrupted this turn before it finished (SPEC §7.2). */
   interrupted: boolean;
+  /** Non-fatal warnings from the gateway (e.g. loop exhaustion, capability skip). */
+  warnings: string[];
 }
 
 interface TurnOutcome {
@@ -55,6 +61,7 @@ interface TurnOutcome {
   label: string;
   routedTo: string | null;
   interrupted: boolean;
+  warnings: string[];
 }
 
 /** Per-message state shared across the master turn and any nested page-agent turns it triggers. */
@@ -121,6 +128,11 @@ export class AgentOrchestrator {
     signal?: AbortSignal
   ): Promise<HandleResult> {
     const session = await ensureSession(input.sessionId, input.pageId);
+    // Tell the client the session id IMMEDIATELY — before the model call, the tool loop, anything else.
+    // A turn that errors / hangs before its terminal `reply` never gets a chance to ship the id via
+    // the reply payload, so this is the only frame that lets "Continue" reach the existing session
+    // after a drop. Fire it even on a re-attached session: the client's stored id still wins on its end.
+    onEvent?.({ type: "session", sessionId: session.id });
     await addMessage({ sessionId: session.id, role: "user", content: input.text });
     // Fetched AFTER persisting the user's message, so its last entry is already this turn's message —
     // callers build `messages` as `[system, ...history]` with no separate trailing user message needed.
@@ -130,27 +142,51 @@ export class AgentOrchestrator {
     }));
 
     const ctx: TurnContext = { sessionId: session.id, audit: [], pending: [], onEvent, signal, history };
-    const outcome = input.pageId
-      ? await this.runPageAgentTurn(input.pageId, input.text, ctx)
-      : await this.runMasterTurn(input.text, ctx);
+
+    // Wrap the turn in a try/catch so a thrown runTurn (timeout, model error, etc.) is *persisted* on
+    // the session BEFORE we rethrow. Without this, the user message at line 124 is written and the
+    // assistant row is never created, leaving a dangling turn with no trace. The WS .catch in
+    // server.ts then turns the rethrow into an error frame so the UI gets a visible terminal state.
+    let outcome: TurnOutcome;
+    try {
+      outcome = input.pageId
+        ? await this.runPageAgentTurn(input.pageId, input.text, ctx)
+        : await this.runMasterTurn(input.text, ctx);
+    } catch (err) {
+      const message = (err as Error).message;
+      await addMessage({
+        sessionId: session.id,
+        role: "assistant",
+        content: `Error: ${message}`,
+        agentProfileId: null,
+        toolCalls: ctx.audit.length ? JSON.stringify(ctx.audit) : null,
+      });
+      throw err;
+    }
+
+    // A turn that produced no model text but raised a warning (e.g. loop exhaustion) would otherwise
+    // commit an empty assistant message and leave the user staring at a blank reply. Substitute the
+    // warning text so the UI surfaces a plain, visible explanation of what stopped the turn.
+    const reply = outcome.reply || (outcome.warnings.length > 0 ? outcome.warnings.join(" ") : outcome.reply);
 
     // Persist the assistant message even when interrupted, so a halted turn's partial reply + audit
     // are never lost from the session history (SPEC §7.2).
     await addMessage({
       sessionId: session.id,
       role: "assistant",
-      content: outcome.reply,
+      content: reply,
       agentProfileId: outcome.agentProfileId,
       toolCalls: ctx.audit.length ? JSON.stringify(ctx.audit) : null,
     });
 
     return {
       sessionId: session.id,
-      reply: outcome.reply,
+      reply,
       activeAgent: outcome.label,
       routedTo: outcome.routedTo,
       pendingConfirmations: ctx.pending,
       interrupted: outcome.interrupted,
+      warnings: outcome.warnings,
     };
   }
 
@@ -191,6 +227,7 @@ export class AgentOrchestrator {
     const result = await this.gateway.runTurn(
       {
         model: config.model,
+        fallbackModel: config.fallbackModel,
         messages,
         tools: config.tools,
         toolRunner,
@@ -207,6 +244,7 @@ export class AgentOrchestrator {
       label: config.label,
       routedTo,
       interrupted: result.interrupted,
+      warnings: result.warnings,
     };
   }
 
@@ -274,6 +312,23 @@ export class AgentOrchestrator {
             await resolveOwnership(created.page.id, "parent");
           }
           ctx.onEvent?.({ type: "page_created", pageId: created.page.id, title: created.page.title });
+          // Append a `pageLink` block to the parent doc so the new subpage is visible in the body too
+          // (not only in the sidebar tree). Uses the root anchor + "after" → page-end append.
+          await ctrl.applyBatch(pageId, [
+            {
+              kind: "insert_block",
+              anchorId: null,
+              position: "after",
+              block: {
+                id: `${created.page.id}__link`,
+                type: "pageLink",
+                // `text` mirrors the title so the block summarizes as its title in the agent outline
+                // (see doc/document.ts `summarize`) instead of showing up as an empty row.
+                text: created.page.title,
+                props: { pageId: created.page.id, title: created.page.title },
+              },
+            },
+          ]);
           return `Created subpage "${created.page.title}" (id=${created.page.id}).`;
         }
         return await runTool(call);
@@ -285,6 +340,7 @@ export class AgentOrchestrator {
     const result = await this.gateway.runTurn(
       {
         model: config.model,
+        fallbackModel: config.fallbackModel,
         messages,
         tools: config.tools,
         toolRunner,
@@ -302,6 +358,7 @@ export class AgentOrchestrator {
       label: config.label,
       routedTo: null,
       interrupted: result.interrupted,
+      warnings: result.warnings,
     };
   }
 }

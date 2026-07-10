@@ -2,7 +2,15 @@
 // Model-free coverage of the chat reducer's streaming assembly — the deterministic core of the WS wiring.
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
-import { chatReducer, INITIAL_CHAT, useAgentChat, type ChatState, type Action } from "./useAgentChat";
+import {
+  chatReducer,
+  INITIAL_CHAT,
+  useAgentChat,
+  parseSlashCommand,
+  type ChatState,
+  type Action,
+} from "./useAgentChat";
+import { api } from "./api";
 import type { ClientFrame, ServerFrame } from "./agentStream";
 
 function run(actions: Action[], start: ChatState = INITIAL_CHAT): ChatState {
@@ -165,6 +173,93 @@ describe("chatReducer", () => {
     expect(s.turns.at(-1)).toMatchObject({ role: "system", text: "model unreachable" });
   });
 
+  it("renders a failed tool_result as a system bubble so the failure is visible", () => {
+    const s = run([
+      { kind: "user_send", text: "build a table" },
+      frame({ type: "tool_result", id: "c1", name: "create_table", ok: false, preview: "missing rows argument" }),
+    ]);
+    expect(s.streaming).toBe(true);
+    expect(s.turns.at(-1)).toMatchObject({
+      role: "system",
+      text: "create_table failed: missing rows argument",
+    });
+  });
+
+  it("ignores successful tool_result frames (ok:true) and surfaces model_fallback as a system note", () => {
+    const s = run([
+      { kind: "user_send", text: "go" },
+      frame({ type: "tool_result", id: "c1", name: "create_table", ok: true, preview: "ok" }),
+      frame({ type: "model_fallback", from: "m-a", to: "m-b", reason: "rate limit" }),
+    ]);
+    // tool_result(ok:true) is silent; model_fallback surfaces a system note naming the new model so
+    // the user knows the answer will come from a different one.
+    const sysTurns = s.turns.filter((t) => t.role === "system");
+    expect(sysTurns).toHaveLength(1);
+    expect(sysTurns[0]!.text).toContain("m-b");
+  });
+
+  it("clears the in-flight bubble on model_fallback (streamed text becomes stale)", () => {
+    // Anything streamed before the swap may have been by the primary that just errored — wiping the
+    // half-formed text prevents the user from watching two replies braid together in one bubble.
+    const s = run([
+      { kind: "user_send", text: "go" },
+      frame({ type: "text", delta: "Half " }),
+      frame({ type: "text", delta: "streamed" }),
+      frame({ type: "model_fallback", from: "m-a", to: "m-b", reason: "rate limit" }),
+    ]);
+    expect(s.turns[1]!.text).toBe(""); // the agent bubble is cleared
+    expect(s.turns[1]!.streaming).toBe(true); // still streaming — the new model will write into it
+  });
+
+  it("renders reply.warnings as system bubbles on the terminal frame", () => {
+    const s = run([
+      { kind: "user_send", text: "loop me" },
+      frame({
+        type: "reply",
+        sessionId: "s",
+        reply: "",
+        activeAgent: "master agent",
+        routedTo: null,
+        pendingConfirmations: [],
+        interrupted: false,
+        warnings: ["Tool loop exceeded 16 iterations; stopping."],
+      }),
+    ]);
+    expect(s.turns.some((t) => t.role === "system" && t.text.includes("exceeded"))).toBe(true);
+  });
+
+  it("stores the session id on the start-of-turn 'session' frame so errored turns still survive", () => {
+    // A `session` frame arrives FIRST in the turn — before text, before a (potential) reply. The
+    // terminal `reply` may never come (model error, dropped connection); this is the only place
+    // session continuity gets a chance to land.
+    const s = run([
+      { kind: "user_send", text: "hi" },
+      frame({ type: "session", sessionId: "sess-early" }),
+      // no terminal reply — the model hung up after shipping the session id
+    ]);
+    expect(s.sessionId).toBe("sess-early");
+  });
+
+  it("hydrate restores a stored session's transcript without marking turns as streaming", () => {
+    const rehydrated = run([
+      {
+        kind: "hydrate",
+        sessionId: "sess-old",
+        turns: [
+          { role: "you", text: "earlier question" },
+          { role: "agent", text: "earlier answer", agent: "Finance agent" },
+        ],
+      },
+    ]);
+    expect(rehydrated.sessionId).toBe("sess-old");
+    expect(rehydrated.turns).toHaveLength(2);
+    expect(rehydrated.turns.map((t) => t.role)).toEqual(["you", "agent"]);
+    expect(rehydrated.turns[0]!.streaming).toBe(false);
+    // Hydration must end any in-flight stream so the resumed conversation doesn't show a caret.
+    expect(rehydrated.streaming).toBe(false);
+    expect(rehydrated.streamingIdx).toBe(-1);
+  });
+
   it("reports a mid-turn socket close but stays quiet when idle", () => {
     const dropped = run([{ kind: "user_send", text: "hi" }, frame({ type: "closed", clean: false })]);
     expect(dropped.streaming).toBe(false);
@@ -241,6 +336,18 @@ describe("useAgentChat session persistence", () => {
     expect(localStorage.getItem("kortex.chatSession.p1")).toBe("sess-42");
   });
 
+  it("persists the session id on the start-of-turn 'session' frame (so a hung/error turn still saves it)", () => {
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("hi");
+      const cb = mockClient.getOnFrame();
+      if (!cb) throw new Error("AgentStreamClient was not constructed");
+      // Only the early `session` frame — no terminal `reply` (simulated model hang).
+      cb({ type: "session", sessionId: "sess-early" });
+    });
+    expect(localStorage.getItem("kortex.chatSession.p1")).toBe("sess-early");
+  });
+
   it("seeds sessionId from localStorage on mount, scoped per page (master uses its own key)", () => {
     localStorage.setItem("kortex.chatSession.p1", "sess-existing");
     const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
@@ -277,5 +384,130 @@ describe("useAgentChat session persistence", () => {
       result.current.send("fresh start");
     });
     expect(mockClient.sent.at(-1)).toMatchObject({ sessionId: null });
+  });
+});
+
+// --- Slash commands (§7) ---------------------------------------------------
+// Slash commands are UI verbs handled entirely on the client; none of them may reach the model.
+
+describe("parseSlashCommand", () => {
+  it("recognises the three commands", () => {
+    expect(parseSlashCommand("/clear")).toEqual({ name: "clear" });
+    expect(parseSlashCommand("/compact")).toEqual({ name: "compact" });
+    expect(parseSlashCommand("/help")).toEqual({ name: "help" });
+  });
+
+  it("is case-insensitive", () => {
+    expect(parseSlashCommand("/CLEAR")).toEqual({ name: "clear" });
+  });
+
+  it("flags a single unknown token as unknown", () => {
+    expect(parseSlashCommand("/nope")).toEqual({ name: "unknown", raw: "/nope" });
+  });
+
+  it("treats prose that merely starts with a slash as a normal message", () => {
+    // "/clear the second column, please" is a request to the agent, not the /clear command.
+    expect(parseSlashCommand("/clear the second column, please")).toBeNull();
+    expect(parseSlashCommand("/compact this table")).toBeNull();
+  });
+
+  it("returns null for ordinary text", () => {
+    expect(parseSlashCommand("hello")).toBeNull();
+  });
+});
+
+describe("useAgentChat slash commands", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    mockClient.sent.length = 0;
+    vi.restoreAllMocks();
+  });
+
+  it("/help prints the command list and never reaches the socket", () => {
+    const { result } = renderHook(() => useAgentChat());
+    act(() => result.current.send("/help"));
+
+    expect(mockClient.sent).toHaveLength(0);
+    expect(result.current.turns).toHaveLength(1);
+    expect(result.current.turns[0]!.role).toBe("system");
+    expect(result.current.turns[0]!.text).toContain("/compact");
+  });
+
+  it("/nope reports an unknown command and never reaches the socket", () => {
+    const { result } = renderHook(() => useAgentChat());
+    act(() => result.current.send("/nope"));
+
+    expect(mockClient.sent).toHaveLength(0);
+    expect(result.current.turns[0]!.text).toContain('Unknown command "/nope"');
+  });
+
+  it("/clear drops the transcript and the stored session id", () => {
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("hi");
+      mockClient.getOnFrame()!(replyFrame("sess-9"));
+    });
+    expect(localStorage.getItem("kortex.chatSession.p1")).toBe("sess-9");
+
+    act(() => result.current.send("/clear"));
+
+    expect(localStorage.getItem("kortex.chatSession.p1")).toBeNull();
+    // Only the "Started a new chat." notice survives.
+    expect(result.current.turns).toHaveLength(1);
+    expect(result.current.turns[0]!.text).toBe("Started a new chat.");
+  });
+
+  it("/compact swaps to the returned session and shows the recap", async () => {
+    const spy = vi
+      .spyOn(api, "compactSession")
+      .mockResolvedValue({ sessionId: "sess-new", summary: "recap text", compactedMessages: 4 });
+
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("hi");
+      mockClient.getOnFrame()!(replyFrame("sess-old"));
+    });
+
+    await act(async () => {
+      result.current.send("/compact");
+    });
+
+    expect(spy).toHaveBeenCalledWith("sess-old");
+    expect(localStorage.getItem("kortex.chatSession.p1")).toBe("sess-new");
+    // The old turns are gone — they are no longer what the model sees.
+    expect(result.current.turns.map((t) => t.text)).toEqual(["Compacted this chat.", "recap text"]);
+    // The recap request itself never went to the agent socket.
+    expect(mockClient.sent.filter((f) => f.type === "user_message")).toHaveLength(1);
+  });
+
+  it("/compact on a failure keeps the transcript and the old session id", async () => {
+    vi.spyOn(api, "compactSession").mockRejectedValue(new Error("boom"));
+
+    const { result } = renderHook(() => useAgentChat({ pageId: "p1" }));
+    act(() => {
+      result.current.send("hi");
+      mockClient.getOnFrame()!(replyFrame("sess-old"));
+    });
+    const before = result.current.turns.length;
+
+    await act(async () => {
+      result.current.send("/compact");
+    });
+
+    expect(localStorage.getItem("kortex.chatSession.p1")).toBe("sess-old");
+    expect(result.current.turns.length).toBeGreaterThan(before);
+    expect(result.current.turns.at(-1)!.text).toContain("Couldn't compact: boom");
+  });
+
+  it("/compact with no session yet says so instead of calling the API", async () => {
+    const spy = vi.spyOn(api, "compactSession");
+    const { result } = renderHook(() => useAgentChat());
+
+    await act(async () => {
+      result.current.send("/compact");
+    });
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(result.current.turns[0]!.text).toContain("Nothing to compact yet");
   });
 });

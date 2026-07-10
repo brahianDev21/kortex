@@ -20,6 +20,9 @@ model Workspace {
   paletteId       String?
   onboarded       Boolean  @default(false)
   defaultModel    String?
+  /// Optional backup model — engaged when the primary errors retryably (network stall, 408/429/404,
+  /// 5xx). Sticky for the rest of the turn, never auto-switches back. Null = no fallback.
+  fallbackModel   String?
   accessTokenHash String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt

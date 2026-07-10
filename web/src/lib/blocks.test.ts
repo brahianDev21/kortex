@@ -184,3 +184,47 @@ describe("Doc-table → BlockNote (SPEC §7.1, §8)", () => {
     expect(docToBlockNote(doc)).toEqual(docToBlockNote(doc));
   });
 });
+
+// --- pageLink (§7) ---------------------------------------------------------
+// The agent (`create_subpage`) and the editor's "New subpage" item write the same block shape. Its
+// identity lives in FLAT props, not in the `bnProps` stash, so `pageId` survives a save/load cycle.
+
+describe("pageLink round-trip", () => {
+  const agentWritten: Doc = [
+    { id: "p2__link", type: "pageLink", text: "Workouts", props: { pageId: "p2", title: "Workouts" } },
+  ];
+
+  it("loads an agent-written pageLink into a BlockNote block with flat props", () => {
+    const [block] = docToBlockNote(agentWritten);
+    expect(block).toMatchObject({
+      id: "p2__link",
+      type: "pageLink",
+      props: { pageId: "p2", title: "Workouts" },
+    });
+  });
+
+  it("survives a save/load cycle without burying pageId in the stash", () => {
+    const bn = docToBlockNote(agentWritten);
+    const saved = blockNoteToDoc(bn as BNBlock[]);
+
+    expect(saved[0]!.props).toEqual({ pageId: "p2", title: "Workouts" });
+    expect(saved[0]!.props).not.toHaveProperty("bnProps");
+    // `text` mirrors the title so the agent's outline names the link instead of showing a blank row.
+    expect(saved[0]!.text).toBe("Workouts");
+
+    // And a second cycle is stable.
+    expect(blockNoteToDoc(docToBlockNote(saved) as BNBlock[])).toEqual(saved);
+  });
+
+  it("falls back to `text` for the title when props lost it", () => {
+    const [block] = docToBlockNote([
+      { id: "l1", type: "pageLink", text: "Renamed", props: { pageId: "p9" } },
+    ]);
+    expect(block!.props).toEqual({ pageId: "p9", title: "Renamed" });
+  });
+
+  it("degrades to an empty pageId rather than throwing on a malformed block", () => {
+    const [block] = docToBlockNote([{ id: "l1", type: "pageLink" }]);
+    expect(block!.props).toEqual({ pageId: "", title: "Untitled" });
+  });
+});

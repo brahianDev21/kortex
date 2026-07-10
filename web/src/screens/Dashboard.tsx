@@ -13,7 +13,7 @@ import {
   type UsageByModel,
   type UsageRange,
 } from "../lib/api";
-import { useSetDefaultModel, useSetModelKey, useUsage } from "../lib/queries";
+import { useSetDefaultModel, useSetFallbackModel, useSetModelKey, useUsage } from "../lib/queries";
 import { Button, Spinner, Tag, TextInput } from "../ui";
 
 export function Dashboard({ onOpenAgents }: { onOpenAgents?: () => void } = {}): JSX.Element {
@@ -21,6 +21,7 @@ export function Dashboard({ onOpenAgents }: { onOpenAgents?: () => void } = {}):
   const [range, setRange] = useState<UsageRange>("all");
   const usageQ = useUsage(range);
   const setModel = useSetDefaultModel();
+  const setFallback = useSetFallbackModel();
 
   return (
     <div className="mx-auto max-w-3xl px-6 py-8">
@@ -54,6 +55,13 @@ export function Dashboard({ onOpenAgents }: { onOpenAgents?: () => void } = {}):
           busy={setModel.isPending}
           error={setModel.isError ? (setModel.error as ApiError).message : null}
           onSave={(m) => setModel.mutate(m)}
+        />
+        <FallbackModelControl
+          fallbackModel={statusQ.data?.fallbackModel ?? null}
+          busy={setFallback.isPending}
+          error={setFallback.isError ? (setFallback.error as ApiError).message : null}
+          onSave={(m) => setFallback.mutate(m)}
+          onClear={() => setFallback.mutate(null)}
         />
         <KeyControl hasKey={statusQ.data?.hasModelKey ?? false} />
       </section>
@@ -283,6 +291,95 @@ function KeyControl({ hasKey }: { hasKey: boolean }): JSX.Element {
       {setKey.isError && (
         <p className="mt-2 text-xs text-accent" role="alert">
           {(setKey.error as ApiError).message}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// --- Fallback model control ----------------------------------------------
+
+function FallbackModelControl({
+  fallbackModel,
+  busy,
+  error,
+  onSave,
+  onClear,
+}: {
+  fallbackModel: string | null;
+  busy: boolean;
+  error: string | null;
+  onSave: (model: string) => void;
+  onClear: () => void;
+}): JSX.Element {
+  // nullable model id with a Clear button — same shape as ModelControl, but the field can be EMPTY
+  // (which means "no fallback configured"). The mutation distinguishes set (string) from clear (null)
+  // via the `api.setFallbackModel` signature.
+  const [draft, setDraft] = useState<string | null>(null);
+  const value = draft ?? fallbackModel ?? "";
+  const dirty = draft != null && draft !== fallbackModel;
+  const isEmpty = (fallbackModel ?? "") === "";
+
+  return (
+    <div className="themed rounded-lg border border-border bg-surface p-4">
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-xs uppercase tracking-widest text-faint">Fallback model</span>
+        {isEmpty ? (
+          <Tag>none</Tag>
+        ) : (
+          <Tag>backup ready</Tag>
+        )}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <TextInput
+          mono
+          spellCheck={false}
+          value={value}
+          placeholder="provider/model"
+          onChange={(e) => setDraft(e.target.value)}
+          className="max-w-sm flex-1"
+        />
+        <Button
+          onClick={() => {
+            const trimmed = value.trim();
+            if (!trimmed) return;
+            onSave(trimmed);
+            setDraft(null);
+          }}
+          disabled={!dirty || busy || !value.trim()}
+        >
+          {busy ? "Saving…" : "Save"}
+        </Button>
+        {dirty ? (
+          <button
+            type="button"
+            onClick={() => setDraft(null)}
+            className="text-xs text-faint hover:text-muted"
+          >
+            Cancel
+          </button>
+        ) : (
+          !isEmpty && (
+            <button
+              type="button"
+              onClick={() => {
+                setDraft(null);
+                onClear();
+              }}
+              className="text-xs text-faint hover:text-muted"
+            >
+              Clear
+            </button>
+          )
+        )}
+      </div>
+      <p className="mt-2 text-xs text-faint">
+        Used automatically if the primary errors retryably (network stall, 408/429/404, 5xx). Bad
+        keys and credit failures fall straight through to the surface — only outages swap.
+      </p>
+      {error && (
+        <p className="mt-2 text-xs text-accent" role="alert">
+          {error}
         </p>
       )}
     </div>

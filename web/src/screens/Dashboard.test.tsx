@@ -26,10 +26,12 @@ const usage: UsageSummary = {
 };
 
 const setDefaultModel = vi.fn();
+const setFallbackModel = vi.fn();
 const setModelKey = vi.fn();
 vi.mock("../lib/queries", () => ({
   useUsage: vi.fn(),
   useSetDefaultModel: vi.fn(),
+  useSetFallbackModel: vi.fn(),
   useSetModelKey: vi.fn(),
 }));
 
@@ -39,7 +41,7 @@ vi.mock("../lib/api", () => ({
   },
 }));
 
-import { useUsage, useSetDefaultModel, useSetModelKey } from "../lib/queries";
+import { useUsage, useSetDefaultModel, useSetFallbackModel, useSetModelKey } from "../lib/queries";
 import { api } from "../lib/api";
 import { Dashboard } from "./Dashboard";
 
@@ -49,6 +51,7 @@ beforeEach(() => {
     onboarded: true,
     paletteId: null,
     defaultModel: "anthropic/claude-sonnet-5",
+    fallbackModel: "openai/gpt-4o-mini",
     hasModelKey: true,
   });
   vi.mocked(useUsage).mockReturnValue({
@@ -62,6 +65,12 @@ beforeEach(() => {
     isError: false,
     error: null,
   } as unknown as ReturnType<typeof useSetDefaultModel>);
+  vi.mocked(useSetFallbackModel).mockReturnValue({
+    mutate: setFallbackModel,
+    isPending: false,
+    isError: false,
+    error: null,
+  } as unknown as ReturnType<typeof useSetFallbackModel>);
   vi.mocked(useSetModelKey).mockReturnValue({
     mutate: setModelKey,
     isPending: false,

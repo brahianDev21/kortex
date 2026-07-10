@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The Home master-agent chat, wired to the streaming WebSocket (SPEC §7.2). Owns the transcript, assembles
 // live text deltas into the in-flight agent bubble, tracks confirmation-gated proposals, and exposes
-// send/interrupt/resolve. The visible transcript is per-mount (not rehydrated from history), but the
-// server-side `sessionId` is persisted to localStorage so a reload/remount keeps talking to the same
-// session — the orchestrator replays that session's prior messages into the model's context, so a
-// follow-up like "continue with the task" still means something after a reload.
+// send/interrupt/resolve. The server-side `sessionId` is persisted to localStorage on the `session`
+// frame (fired at the START of every turn, before any model call), and the visible transcript is
+// rehydrated from `GET /chat/sessions/:id/messages` on mount when a stored session exists — so a
+// reload shows the prior conversation, and a turn that never reaches its terminal `reply` still leaves
+// a usable session id for "Continue".
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import { AgentStreamClient, type ConfirmDecision, type ServerFrame } from "./agentStream";
+import { api } from "./api";
 
 /** One session per chat scope (a page, or "master" for Home) so switching pages doesn't cross-talk. */
 function sessionStorageKey(pageId?: string | null): string {
@@ -81,7 +83,45 @@ export type Action =
   | { kind: "user_send"; text: string }
   | { kind: "frame"; frame: ServerFrame }
   | { kind: "confirm_local"; id: string; decision: ConfirmDecision }
-  | { kind: "reset"; activeAgent: string };
+  | { kind: "reset"; activeAgent: string }
+  /** Push a client-side notice (slash-command output, errors) without involving the server. */
+  | { kind: "system"; text: string }
+  /** `/compact` landed: drop the transcript, adopt the new session, show the recap. */
+  | { kind: "compacted"; sessionId: string; summary: string }
+  /** Replace the visible transcript with a sequence of pre-existing messages, e.g. from
+   *  `GET /chat/sessions/:id/messages`. Each entry maps to a `Turn`; streaming flags are always
+   *  false since these are completed turns. */
+  | {
+      kind: "hydrate";
+      turns: Array<Omit<Turn, "id"> & { id?: number }>;
+      sessionId: string;
+    };
+
+/**
+ * Slash commands are handled entirely on the client and never reach the model (they are UI verbs, not
+ * requests to an agent). A command is recognised only when the whole message is a single `/word` token,
+ * so ordinary prose that happens to start with a slash ("/clear the second column, please") still goes
+ * to the agent as a normal message.
+ */
+export type SlashCommand =
+  | { name: "clear" }
+  | { name: "compact" }
+  | { name: "help" }
+  | { name: "unknown"; raw: string };
+
+export function parseSlashCommand(text: string): SlashCommand | null {
+  if (!text.startsWith("/")) return null;
+  if (/\s/.test(text)) return null; // multi-token → prose, hand it to the agent
+  const word = text.slice(1).toLowerCase();
+  if (word === "clear" || word === "compact" || word === "help") return { name: word };
+  return { name: "unknown", raw: text };
+}
+
+const HELP_TEXT = [
+  "/clear — start a new chat (drops this session's context)",
+  "/compact — summarize this chat and continue with the recap as context",
+  "/help — show this list",
+].join("\n");
 
 function pushTurn(state: ChatState, turn: Omit<Turn, "id">): ChatState {
   return { ...state, turns: [...state.turns, { ...turn, id: state.nextId }], nextId: state.nextId + 1 };
@@ -111,6 +151,41 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
     case "reset":
       // "New chat": drop the transcript and session id so the next send starts a fresh server session.
       return { ...INITIAL_CHAT, activeAgent: action.activeAgent };
+
+    case "system":
+      return pushTurn(state, { role: "system", text: action.text });
+
+    case "compacted": {
+      // The recap replaces the transcript: the old turns are no longer what the model sees, so showing
+      // them would misrepresent the agent's context. The old session still exists server-side.
+      const fresh: ChatState = { ...INITIAL_CHAT, activeAgent: state.activeAgent, nextId: state.nextId };
+      const withNotice = pushTurn(fresh, { role: "system", text: "Compacted this chat." });
+      const withSummary = pushTurn(withNotice, {
+        role: "agent",
+        text: action.summary,
+        agent: state.activeAgent,
+      });
+      return { ...withSummary, sessionId: action.sessionId };
+    }
+
+    case "hydrate": {
+      // Replay a stored session's messages into the visible transcript. Stamp ids sequentially so the
+      // existing `nextId` monotonic guarantee holds for any subsequent streaming turn.
+      const baseId = state.nextId;
+      const turns: Turn[] = action.turns.map((t, i) => ({
+        ...t,
+        streaming: false,
+        id: t.id ?? baseId + i,
+      }));
+      return {
+        ...state,
+        turns,
+        sessionId: action.sessionId,
+        nextId: baseId + action.turns.length,
+        streaming: false,
+        streamingIdx: -1,
+      };
+    }
 
     case "user_send": {
       // Push the user's turn, then open a fresh empty agent bubble to stream into.
@@ -144,6 +219,39 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
         case "done":
           // `done` fires per model iteration across a tool loop — not the end of the turn. Ignore.
           return state;
+
+        case "session": {
+          // Stamp the session id immediately — the terminal `reply` may never arrive (error, drop), and
+          // a "continue with the task" follow-up still needs to reach this same session row. The actual
+          // `writeStoredSession` call lives in the hook so it can capture the *current* pageId.
+          return { ...state, sessionId: f.sessionId };
+        }
+
+        case "model_fallback": {
+          // The gateway swapped models mid-turn — anything streamed so far is stale (it was being
+          // produced by the primary that just errored). Clear the in-flight bubble so the user does
+          // not watch half-formed text get scribbled over by a fresh reply, and surface a system
+          // note naming the new model. The agent label stays the same; the model underneath changed.
+          const cleared =
+            state.streamingIdx >= 0
+              ? patchTurn(state.turns, state.streamingIdx, (t) => ({ ...t, text: "", tool: undefined }))
+              : state.turns;
+          const note = `switched to ${f.to} (primary unavailable)`;
+          return {
+            ...state,
+            turns: [...cleared, { id: state.nextId, role: "system", text: note }],
+            nextId: state.nextId + 1,
+          };
+        }
+          // `done` fires per model iteration across a tool loop — not the end of the turn. Ignore.
+          return state;
+
+        case "tool_result": {
+          // A failed tool call would otherwise disappear into the model's next message — surface it
+          // as a system bubble so the user can see WHY the agent's next reply says what it says.
+          if (f.ok) return state;
+          return pushTurn(state, { role: "system", text: `${f.name} failed: ${f.preview}` });
+        }
 
         case "text": {
           if (state.streamingIdx < 0) return state;
@@ -198,7 +306,14 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
           return state;
 
         case "reply": {
-          const ended = endStream(state);
+          let ended = endStream(state);
+          // Surface any warnings (loop exhaustion, capability skip, etc.) as system bubbles so the
+          // user sees *why* the reply looks the way it does, instead of a silent blank turn.
+          if (f.warnings && f.warnings.length > 0) {
+            for (const w of f.warnings) {
+              ended = pushTurn(ended, { role: "system", text: w });
+            }
+          }
           const idx = state.streamingIdx;
           const turns =
             idx >= 0
@@ -276,6 +391,11 @@ export function useAgentChat(options?: AgentChatOptions): AgentChat {
   if (clientRef.current === null) {
     clientRef.current = new AgentStreamClient((frame) => {
       dispatch({ kind: "frame", frame });
+      // Persist the session id from the START-of-turn `session` frame (not just the terminal `reply`)
+      // so an errored or interrupted turn still leaves a working session id for "Continue".
+      if (frame.type === "session") {
+        writeStoredSession(optionsRef.current?.pageId, frame.sessionId);
+      }
       if (frame.type === "reply") {
         writeStoredSession(optionsRef.current?.pageId, frame.sessionId);
         if (optionsRef.current?.pageId) optionsRef.current.onTurnComplete?.();
@@ -286,22 +406,112 @@ export function useAgentChat(options?: AgentChatOptions): AgentChat {
     });
   }
 
+  // On mount (and whenever the pageId scope changes), pull the stored session's transcript back from
+  // the server so a reload shows the prior conversation instead of a blank pane. Failure is
+  // intentionally silent — a missing/expired session id simply leaves the pane empty; the user can
+  // still send and will start a fresh session on the next turn.
+  useEffect(() => {
+    const stored = readStoredSession(options?.pageId);
+    if (!stored) return;
+    let cancelled = false;
+    api
+      .sessionMessages(stored)
+      .then((messages) => {
+        if (cancelled) return;
+        if (!messages || messages.length === 0) return;
+        const turns: Array<Omit<Turn, "id"> & { id?: number }> = messages.map((m) => ({
+          role: m.role === "user" ? "you" : m.role === "assistant" ? "agent" : "system",
+          text: m.content,
+          // agent labels are not persisted on the message row; we don't try to recover them here —
+          // a missing label renders as the default "master agent" badge downstream.
+        }));
+        dispatch({ kind: "hydrate", turns, sessionId: stored });
+      })
+      .catch(() => {
+        // Session no longer exists (server cleared) or transient failure — drop the stale id so a
+        // subsequent send starts a fresh one instead of being wedged on a ghost session.
+        if (cancelled) return;
+        writeStoredSession(options?.pageId, null);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // options?.pageId is the only scope key that affects which session we read from; re-running on
+    // every other `options` reference change would be wasted work.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [options?.pageId]);
+
   useEffect(() => {
     const client = clientRef.current;
     return () => client?.close();
   }, []);
 
-  const send = useCallback((raw: string) => {
-    const text = raw.trim();
-    if (!text) return;
-    dispatch({ kind: "user_send", text });
-    clientRef.current?.send({
-      type: "user_message",
-      text,
-      sessionId: sessionRef.current,
-      pageId: optionsRef.current?.pageId ?? null,
-    });
+  const clearSession = useCallback(() => {
+    writeStoredSession(optionsRef.current?.pageId, null);
+    dispatch({ kind: "reset", activeAgent: optionsRef.current?.initialAgent ?? INITIAL_CHAT.activeAgent });
   }, []);
+
+  /** Run a slash command locally. Never touches the WebSocket — these are UI verbs, not agent requests. */
+  const runCommand = useCallback(
+    async (command: SlashCommand): Promise<void> => {
+      switch (command.name) {
+        case "help":
+          dispatch({ kind: "system", text: HELP_TEXT });
+          return;
+
+        case "clear":
+          clearSession();
+          dispatch({ kind: "system", text: "Started a new chat." });
+          return;
+
+        case "compact": {
+          const sessionId = sessionRef.current;
+          if (!sessionId) {
+            dispatch({ kind: "system", text: "Nothing to compact yet — this chat is empty." });
+            return;
+          }
+          dispatch({ kind: "system", text: "Compacting…" });
+          try {
+            const result = await api.compactSession(sessionId);
+            writeStoredSession(optionsRef.current?.pageId, result.sessionId);
+            dispatch({ kind: "compacted", sessionId: result.sessionId, summary: result.summary });
+          } catch (err) {
+            // Leave the transcript and the old session id untouched — a failed compact must not lose
+            // the conversation it was trying to preserve.
+            dispatch({ kind: "system", text: `Couldn't compact: ${(err as Error).message}` });
+          }
+          return;
+        }
+
+        case "unknown":
+          dispatch({ kind: "system", text: `Unknown command "${command.raw}". Try /help.` });
+          return;
+      }
+    },
+    [clearSession]
+  );
+
+  const send = useCallback(
+    (raw: string) => {
+      const text = raw.trim();
+      if (!text) return;
+
+      const command = parseSlashCommand(text);
+      if (command) {
+        void runCommand(command);
+        return;
+      }
+
+      dispatch({ kind: "user_send", text });
+      clientRef.current?.send({
+        type: "user_message",
+        text,
+        sessionId: sessionRef.current,
+        pageId: optionsRef.current?.pageId ?? null,
+      });
+    },
+    [runCommand]
+  );
 
   const interrupt = useCallback(() => {
     clientRef.current?.interrupt();
@@ -310,11 +520,6 @@ export function useAgentChat(options?: AgentChatOptions): AgentChat {
   const resolve = useCallback((id: string, decision: ConfirmDecision) => {
     dispatch({ kind: "confirm_local", id, decision });
     clientRef.current?.confirm(id, decision);
-  }, []);
-
-  const clearSession = useCallback(() => {
-    writeStoredSession(optionsRef.current?.pageId, null);
-    dispatch({ kind: "reset", activeAgent: optionsRef.current?.initialAgent ?? INITIAL_CHAT.activeAgent });
   }, []);
 
   return {

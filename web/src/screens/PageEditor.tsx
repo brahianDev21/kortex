@@ -5,17 +5,30 @@
 // repaints with the rest of the chrome.
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCreateBlockNote } from "@blocknote/react";
+import {
+  useCreateBlockNote,
+  SuggestionMenuController,
+  getDefaultReactSlashMenuItems,
+} from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
-import type { PartialBlock } from "@blocknote/core";
+import {
+  BlockNoteSchema,
+  defaultBlockSpecs,
+  filterSuggestionItems,
+  // Named `…ForSlashMenu` since 0.51 (it was `insertOrUpdateBlock` in earlier releases).
+  insertOrUpdateBlockForSlashMenu,
+  type PartialBlock,
+} from "@blocknote/core";
 import "@blocknote/mantine/style.css";
 import "../blocknote-theme.css";
 import { api, type PageMeta } from "../lib/api";
 import { docToBlockNote, blockNoteToDoc, type BNBlock, type Doc } from "../lib/blocks";
 import { useAgentChat } from "../lib/useAgentChat";
+import { useInvalidateTree } from "../lib/queries";
 import { Button, Spinner, Tag } from "../ui";
 import { AgentChatPanel } from "./AgentChatPanel";
 import { RevisionHistory } from "./RevisionHistory";
+import { createPageLinkSpec, type NavigateToPage } from "./PageLinkBlock";
 
 // Every colour is a reference to our palette tokens, so switching palette repaints the editor too.
 const EDITOR_THEME = {
@@ -36,10 +49,20 @@ const EDITOR_THEME = {
 
 type SaveState = "idle" | "saving" | "saved";
 
-export function PageEditor({ page, onRenamed }: { page: PageMeta; onRenamed: () => void }): JSX.Element {
+export function PageEditor({
+  page,
+  onRenamed,
+  onOpenPage,
+}: {
+  page: PageMeta;
+  onRenamed: () => void;
+  /** Navigate to another page — fired when a `pageLink` block in this page's body is clicked. */
+  onOpenPage: NavigateToPage;
+}): JSX.Element {
   const queryClient = useQueryClient();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const invalidateTree = useInvalidateTree();
   // Bumped after an undo/restore to force the editor to remount from the refetched content — BlockNote
   // holds its own state, so a bare query refetch alone won't repaint it.
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -80,12 +103,19 @@ export function PageEditor({ page, onRenamed }: { page: PageMeta; onRenamed: () 
         onRenamed={onRenamed}
         onOpenHistory={() => setHistoryOpen(true)}
         onOpenAssistant={() => setAssistantOpen(true)}
+        onOpenPage={onOpenPage}
+        onTreeChanged={() => void invalidateTree()}
       />
       {historyOpen && (
         <RevisionHistory pageId={page.id} onClose={() => setHistoryOpen(false)} onReload={reload} />
       )}
       {assistantOpen && (
-        <PageAssistant pageId={page.id} onClose={() => setAssistantOpen(false)} onReload={reload} />
+        <PageAssistant
+          pageId={page.id}
+          onClose={() => setAssistantOpen(false)}
+          onReload={reload}
+          onPageCreated={() => void invalidateTree()}
+        />
       )}
     </>
   );
@@ -97,20 +127,42 @@ function EditorPane({
   onRenamed,
   onOpenHistory,
   onOpenAssistant,
+  onOpenPage,
+  onTreeChanged,
 }: {
   page: PageMeta;
   initialDoc: Doc;
   onRenamed: () => void;
   onOpenHistory: () => void;
   onOpenAssistant: () => void;
+  onOpenPage: NavigateToPage;
+  onTreeChanged: () => void;
 }): JSX.Element {
   const initialContent = useMemo(() => {
     const blocks = docToBlockNote(initialDoc);
     return blocks.length ? (blocks as unknown as PartialBlock[]) : undefined;
   }, [initialDoc]);
 
+  // BlockNote owns the lifecycle of block components, so the navigate callback reaches `pageLink` through
+  // a ref instead of a prop. Kept fresh on every render; the schema itself is built once.
+  const navRef = useRef<NavigateToPage>(onOpenPage);
+  navRef.current = onOpenPage;
+
+  const schema = useMemo(
+    () =>
+      BlockNoteSchema.create({
+        blockSpecs: {
+          ...defaultBlockSpecs,
+          // 0.51's `createReactBlockSpec` returns a factory — call it to get the spec.
+          pageLink: createPageLinkSpec(navRef)(),
+        },
+      }),
+    []
+  );
+
   const editor = useCreateBlockNote({
     initialContent,
+    schema,
     // Enable the built-in table block (SPEC §7.1 — Phase 2 structured tables). The default schema ships with
     // paragraph/headings/lists/etc. but tables are opt-in; without this flag, an agent-built table would
     // render as the unknown-block fallback.
@@ -135,6 +187,23 @@ function EditorPane({
     timer.current = setTimeout(() => void save(), 800);
   }, [save]);
 
+  /**
+   * "New subpage" — the in-editor counterpart to the sidebar's `+` and to the page agent's
+   * `create_subpage` tool. Creates the page, drops a `pageLink` block at the cursor, and refreshes the
+   * tree. Ownership resolves to `parent` for the same reason the agent's tool does: this page is the
+   * unambiguous owner of a child created from inside it, so there is nothing to ask the user.
+   */
+  const insertSubpage = useCallback(async () => {
+    const { page: created, ownershipQuestion } = await api.createSubpage(page.id, "Untitled");
+    if (ownershipQuestion) await api.resolveOwnership(created.id, "parent");
+    insertOrUpdateBlockForSlashMenu(editor, {
+      type: "pageLink",
+      props: { pageId: created.id, title: created.title },
+    });
+    onTreeChanged();
+    scheduleSave();
+  }, [editor, page.id, onTreeChanged, scheduleSave]);
+
   return (
     <div className="mx-auto flex h-full max-w-3xl flex-col px-6 py-8">
       <div className="flex items-baseline justify-between gap-4">
@@ -150,7 +219,27 @@ function EditorPane({
         </div>
       </div>
       <div className="-mx-2 mt-4 flex-1">
-        <BlockNoteView editor={editor} theme={EDITOR_THEME} onChange={scheduleSave} />
+        {/* The default slash menu is replaced so we can append "New subpage" to it. */}
+        <BlockNoteView editor={editor} theme={EDITOR_THEME} onChange={scheduleSave} slashMenu={false}>
+          <SuggestionMenuController
+            triggerCharacter="/"
+            getItems={async (query) =>
+              filterSuggestionItems(
+                [
+                  ...getDefaultReactSlashMenuItems(editor),
+                  {
+                    title: "New subpage",
+                    subtext: "Create a page nested under this one and link it here",
+                    aliases: ["subpage", "child", "nested"],
+                    group: "Basic blocks",
+                    onItemClick: () => void insertSubpage(),
+                  },
+                ],
+                query
+              )
+            }
+          />
+        </BlockNoteView>
       </div>
     </div>
   );
@@ -194,10 +283,12 @@ function PageAssistant({
   pageId,
   onClose,
   onReload,
+  onPageCreated,
 }: {
   pageId: string;
   onClose: () => void;
   onReload: () => Promise<void>;
+  onPageCreated: () => void;
 }): JSX.Element {
   const chat = useAgentChat({
     pageId,
@@ -205,6 +296,7 @@ function PageAssistant({
     onTurnComplete: () => {
       void onReload();
     },
+    onPageCreated,
   });
 
   return (

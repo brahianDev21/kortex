@@ -19,6 +19,21 @@ const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
 /** No bytes for this long on an open stream means the provider connection stalled — abort it. */
 const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
 
+/**
+ * Typed error from a ModelProvider — distinguishes an HTTP response failure (with a `status`) from a
+ * network / stall / abort (no `status`). The ModelGateway uses this to decide whether to swap to a
+ * fallback model: provider outages and rate limits are retryable; bad inputs / bad keys / no credits
+ * would fail identically on the backup, so they are not.
+ */
+export class ProviderError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "ProviderError";
+    this.status = status;
+  }
+}
+
 export interface OpenRouterOptions {
   baseUrl?: string;
   /** Injectable for tests; defaults to global fetch. */
@@ -65,7 +80,16 @@ export class OpenRouterProvider implements ModelProvider {
     });
 
     if (!res.ok || !res.body) {
-      throw new Error(`OpenRouter request failed with status ${res.status}`);
+      // Read the response body so the message carries the provider's own explanation (e.g.
+      // "insufficient credits", "model not found") — a bare "status 429" leaves the gateway guessing.
+      let detail = "";
+      try {
+        detail = (await res.text()).slice(0, 500);
+      } catch {
+        /* unreadable body — status alone still tells the gateway how to react */
+      }
+      const suffix = detail ? `: ${detail}` : "";
+      throw new ProviderError(`OpenRouter request failed with status ${res.status}${suffix}`, res.status);
     }
 
     const decoder = new OpenRouterSSEDecoder();
@@ -90,8 +114,9 @@ export class OpenRouterProvider implements ModelProvider {
       timer = setTimeout(() => {
         // Reject BEFORE cancelling: `reader.cancel()` resolves any pending `read()` with `{done: true}`
         // as a side effect, which would otherwise win the race and make this look like a clean end of
-        // stream instead of a stall.
-        const err = new Error(`OpenRouter stream stalled (no data for ${this.idleTimeoutMs}ms)`);
+        // stream instead of a stall. NO `status` is set — a stall is a transport failure, not an HTTP
+        // error, and the gateway's fallback logic switches on that absence.
+        const err = new ProviderError(`OpenRouter stream stalled (no data for ${this.idleTimeoutMs}ms)`);
         reject(err);
         reader.cancel(err).catch(() => {});
       }, this.idleTimeoutMs);

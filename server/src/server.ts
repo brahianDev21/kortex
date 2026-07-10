@@ -37,6 +37,8 @@ import { resolveConfirmation } from "./agent/confirmationService.js";
 import { summarizeUsage } from "./usageRepo.js";
 import { editingTools } from "./agent/toolRunner.js";
 import { destructiveToolDefs } from "./agent/destructiveTools.js";
+import { getSession, listMessages } from "./chatRepo.js";
+import { compactSession, SessionNotFound, NothingToCompact } from "./agent/compact.js";
 import {
   createAgentProfile,
   deleteAgentProfile,
@@ -263,6 +265,38 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     return { label: await activeAgentLabel(pageId ?? null) };
   });
 
+  // Rehydrate a chat session's transcript — powers the "reload shows the conversation" UX. A missing
+  // session returns an empty array (the client treats an empty session as nothing to render rather
+  // than a 404, so a cleared session id never blocks the chat from mounting).
+  app.get("/chat/sessions/:id/messages", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const session = await getSession(id);
+    if (!session) return reply.code(404).send({ error: "session not found" });
+    const messages = await listMessages(id);
+    return {
+      messages: messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        agentProfileId: m.agentProfileId,
+        createdAt: m.createdAt.toISOString(),
+      })),
+    };
+  });
+
+  // `/compact` (SPEC §7.2): fold this session's transcript into a recap and continue in a fresh session
+  // seeded with it. The old session is retained. Summarization runs with no tools.
+  app.post("/chat/sessions/:id/compact", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    try {
+      return await compactSession(gateway, id);
+    } catch (err) {
+      if (err instanceof SessionNotFound) return reply.code(404).send({ error: err.message });
+      if (err instanceof NothingToCompact) return reply.code(400).send({ error: err.message });
+      return reply.code(502).send({ error: (err as Error).message });
+    }
+  });
+
   // Commit or discard a destructive action the model proposed (SPEC §11.2). The model can never run
   // these itself — only this user-driven endpoint executes them, and only once.
   app.post("/confirmations/:id", async (req, reply) => {
@@ -286,19 +320,31 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
   app.get("/onboarding/palettes", async () => ({ palettes: PALETTES }));
 
   // Set onboarding workspace settings. A bad paletteId is rejected before it is stored.
+  // `fallbackModel` may be a string (set) or null (clear) — null is distinct from "field omitted",
+  // which would have meant "leave unchanged". This lets the dashboard's Clear button actually empty
+  // the slot instead of being silently ignored.
   app.patch("/workspace", async (req, reply) => {
-    const { paletteId, defaultModel, name } = (req.body ?? {}) as {
+    const { paletteId, defaultModel, name, fallbackModel } = (req.body ?? {}) as {
       paletteId?: unknown;
       defaultModel?: unknown;
       name?: unknown;
+      fallbackModel?: unknown;
     };
     if (paletteId !== undefined && (typeof paletteId !== "string" || !isValidPalette(paletteId))) {
       return reply.code(400).send({ error: `unknown paletteId "${String(paletteId)}"` });
+    }
+    if (
+      fallbackModel !== undefined &&
+      fallbackModel !== null &&
+      typeof fallbackModel !== "string"
+    ) {
+      return reply.code(400).send({ error: "fallbackModel must be a string or null" });
     }
     await updateWorkspace({
       ...(typeof paletteId === "string" ? { paletteId } : {}),
       ...(typeof defaultModel === "string" ? { defaultModel } : {}),
       ...(typeof name === "string" ? { name } : {}),
+      ...(fallbackModel !== undefined ? { fallbackModel: fallbackModel as string | null } : {}),
     });
     return getOnboardingStatus(opts.masterKey);
   });

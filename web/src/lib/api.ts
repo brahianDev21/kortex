@@ -52,6 +52,8 @@ export interface OnboardingStatus {
   onboarded: boolean;
   paletteId: string | null;
   defaultModel: string | null;
+  /** Optional backup model — engaged when the primary errors retryably. */
+  fallbackModel: string | null;
   hasModelKey: boolean;
 }
 
@@ -61,6 +63,17 @@ export interface ChatReply {
   activeAgent: string;
   routedTo: string | null;
   interrupted: boolean;
+}
+
+/** One persisted chat message returned by `GET /chat/sessions/:id/messages`. The full Prisma Message
+ *  also carries `toolCalls` (audit JSON); the UI re-renders history from `role`+`content` alone and
+ *  does not surface tool-call history per turn. */
+export interface ChatMessage {
+  id: string;
+  role: string;
+  content: string;
+  agentProfileId: string | null;
+  createdAt: string;
 }
 
 /** A page row from the backend (a subset of the Prisma Page we actually use). */
@@ -237,6 +250,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ text, sessionId }),
     }),
+  // Replay one stored session's messages — used to rehydrate the visible transcript on mount so a
+  // reload doesn't open to an empty pane.
+  sessionMessages: (id: string) =>
+    request<{ messages: ChatMessage[] }>(`/chat/sessions/${id}/messages`).then((r) => r.messages),
+  // `/compact`: fold the session into a recap and continue in the returned fresh session id.
+  compactSession: (id: string) =>
+    request<{ sessionId: string; summary: string; compactedMessages: number }>(
+      `/chat/sessions/${id}/compact`,
+      { method: "POST" }
+    ),
 
   // --- Dashboard (SPEC §8) ---
   usage: (range?: UsageRange) =>
@@ -245,6 +268,14 @@ export const api = {
     request<OnboardingStatus>("/workspace", {
       method: "PATCH",
       body: JSON.stringify({ defaultModel }),
+    }),
+  // `null` CLEARs the workspace's configured fallback (sends an explicit null); `undefined` callers
+  // should omit the key entirely so the server treats it as "leave unchanged". The mutation pair is
+  // set/clear so the dashboard's Clear button can actually empty the slot.
+  setFallbackModel: (fallbackModel: string | null) =>
+    request<OnboardingStatus>("/workspace", {
+      method: "PATCH",
+      body: JSON.stringify({ fallbackModel }),
     }),
   setModelKey: (apiKey: string) =>
     request<OnboardingStatus>("/model-key", { method: "PUT", body: JSON.stringify({ apiKey }) }),

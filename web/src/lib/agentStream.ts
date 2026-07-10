@@ -22,10 +22,19 @@ export interface PendingConfirmation {
 /** Frames the server sends. `done`/`usage` fire per model iteration; `reply` is the one terminal frame. */
 export type ServerFrame =
   | { type: "connected" }
+  /** Fired at the very start of every turn (before the first model call) with the session the
+   *  orchestrator has bound this turn to. The client persists it immediately so an errored or
+   *  interrupted turn still leaves "Continue" pointing at this same session. */
+  | { type: "session"; sessionId: string }
   | { type: "text"; delta: string }
   | { type: "tool_call"; toolCall: ToolCall }
   | { type: "usage"; tokensIn: number; tokensOut: number; costUsd: number }
   | { type: "done"; finishReason: string }
+  /** A tool's result, emitted right after the gateway runs it. `ok:false` means the result text
+   *  starts with "Error: " — rendered as a system bubble so failures don't vanish silently. */
+  | { type: "tool_result"; id: string; name: string; ok: boolean; preview: string }
+  /** The gateway swapped to a fallback model mid-turn. Currently parsed-only; richer UI later. */
+  | { type: "model_fallback"; from: string; to: string; reason: string }
   | { type: "agent_switch"; label: string; pageId: string }
   | { type: "page_created"; pageId: string; title: string }
   | { type: "confirmation_requested"; id: string; tool: string; args: Record<string, unknown> }
@@ -37,6 +46,7 @@ export type ServerFrame =
       routedTo: string | null;
       pendingConfirmations: PendingConfirmation[];
       interrupted: boolean;
+      warnings?: string[];
     }
   | { type: "interrupted" }
   | { type: "confirmation_resolved"; id: string; ok: boolean; [k: string]: unknown }

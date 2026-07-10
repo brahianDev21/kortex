@@ -39,13 +39,19 @@ export const editingTools: ToolDef[] = [
     name: "create_table",
     description:
       "Create a structured table (SPEC §7.1). Anchors it relative to an existing block; the table block " +
-      "has no prior read requirement (it is brand new), but the anchor must exist. Returns the new table " +
-      "id. Use `add_row` / `add_column` after a `read_block` to grow it.",
+      "has no prior read requirement (it is brand new), but the anchor must exist. Omit `anchorId` to " +
+      "append to the end of the page — use this when the page is empty. Returns the new table id. Use " +
+      "`add_row` / `add_column` after a `read_block` to grow it.",
     parameters: {
       type: "object",
       properties: {
         blockId: { type: "string", description: "Stable id for the new table block." },
-        anchorId: { type: "string", description: "Existing block id to anchor the new table next to." },
+        anchorId: {
+          type: "string",
+          description:
+            "Existing block id to anchor the new table next to. Omit to append to the end of the page — " +
+            "use this when the page is empty.",
+        },
         position: { type: "string", enum: ["before", "after"], description: "Place relative to anchor." },
         columns: {
           type: "array",
@@ -66,7 +72,7 @@ export const editingTools: ToolDef[] = [
         },
         summary: { type: "string", description: "One-line summary of the change." },
       },
-      required: ["blockId", "anchorId", "position", "columns"],
+      required: ["blockId", "position", "columns"],
     },
   },
   {
@@ -149,8 +155,12 @@ export function makeToolRunner(
         }
         case "create_table": {
           const blockId = String(call.arguments.blockId);
-          const anchorId = String(call.arguments.anchorId);
-          const position = String(call.arguments.position) as "before" | "after";
+          // `anchorId` is OPTIONAL — omit it to append to an empty page (root anchor). Pass `null`
+          // through as `null`; do NOT coerce `undefined`/`missing` to the string "undefined".
+          const rawAnchor = call.arguments.anchorId;
+          const anchorId: string | null = typeof rawAnchor === "string" ? rawAnchor : null;
+          const rawPosition = call.arguments.position;
+          const position: "before" | "after" = rawPosition === "before" ? "before" : "after";
           const columns = call.arguments.columns as TableProps["columns"];
           const rows = (call.arguments.rows as TableProps["rows"] | undefined) ?? [];
           const summary = call.arguments.summary as string | undefined;

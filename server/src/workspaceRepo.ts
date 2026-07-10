@@ -38,14 +38,27 @@ export async function getWorkspace(): Promise<Workspace> {
   return existing ?? (await prisma.workspace.create({ data: {} }));
 }
 
-/** Patch the provided onboarding settings on the singleton workspace. */
+/** Patch the provided onboarding settings on the singleton workspace. The `fallbackModel` accepts a
+ *  string (set) or `null` (clear) — callers wanting "leave unchanged" must omit the key entirely. */
 export async function updateWorkspace(input: {
   paletteId?: string;
   defaultModel?: string;
   name?: string;
+  fallbackModel?: string | null;
 }): Promise<Workspace> {
   const ws = await getWorkspace();
-  return prisma.workspace.update({ where: { id: ws.id }, data: input });
+  // Only carry fields Prisma should actually touch; passing `undefined` for keys preserves them.
+  const data: {
+    paletteId?: string;
+    defaultModel?: string;
+    name?: string;
+    fallbackModel?: string | null;
+  } = {};
+  if (input.paletteId !== undefined) data.paletteId = input.paletteId;
+  if (input.defaultModel !== undefined) data.defaultModel = input.defaultModel;
+  if (input.name !== undefined) data.name = input.name;
+  if (input.fallbackModel !== undefined) data.fallbackModel = input.fallbackModel;
+  return prisma.workspace.update({ where: { id: ws.id }, data });
 }
 
 /** Mark onboarding finished (SPEC §8.1). */
@@ -58,6 +71,8 @@ export interface OnboardingStatus {
   onboarded: boolean;
   paletteId: string | null;
   defaultModel: string | null;
+  /** Optional backup model — engaged when the primary errors retryably. */
+  fallbackModel: string | null;
   /** Whether an OpenRouter key has been connected (never the key itself). */
   hasModelKey: boolean;
 }
@@ -70,6 +85,7 @@ export async function getOnboardingStatus(masterKey: Buffer): Promise<Onboarding
     onboarded: ws.onboarded,
     paletteId: ws.paletteId,
     defaultModel: ws.defaultModel,
+    fallbackModel: ws.fallbackModel,
     hasModelKey,
   };
 }

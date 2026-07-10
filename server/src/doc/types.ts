@@ -53,14 +53,21 @@ export interface OutlineEntry {
 
 export type InsertPosition = "before" | "after";
 
-/** ID-anchored block operations the agent composes (SPEC §7.1). */
+/** ID-anchored block operations the agent composes (SPEC §7.1).
+ *
+ * For `insert_block` and `create_table`, `anchorId` may be `null` to address the document root.
+ * `null` + `position: "after"`  → append to the end of the root.
+ * `null` + `position: "before"` → prepend to the start of the root.
+ * Use this when the page is empty (`content === "[]"`) — there is no block id to anchor to.
+ * `move_block` always requires a real anchor (no root-relative moves).
+ */
 export type BlockOp =
-  | { kind: "insert_block"; block: Block; anchorId: string; position: InsertPosition }
+  | { kind: "insert_block"; block: Block; anchorId: string | null; position: InsertPosition }
   | { kind: "update_block"; id: string; patch: Partial<Omit<Block, "id">> }
   | { kind: "delete_block"; id: string }
   | { kind: "move_block"; id: string; anchorId: string; position: InsertPosition }
   // Structured-table ops (SPEC §7.1): create a new table, append a row, append a column, update a cell.
-  | { kind: "create_table"; blockId: string; anchorId: string; position: InsertPosition; props: TableProps }
+  | { kind: "create_table"; blockId: string; anchorId: string | null; position: InsertPosition; props: TableProps }
   | { kind: "add_row"; id: string; cells: Record<string, string> }
   | { kind: "add_column"; id: string; name: string }
   | { kind: "update_cell"; tableId: string; rowId: string; columnId: string; value: string };

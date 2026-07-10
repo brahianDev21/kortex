@@ -4,7 +4,51 @@ All notable changes to Kortex are documented here (auto-appended by the `changel
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
-- 2026-07-10 — changed `server/src/agent/toolRunner.ts`
+
+### 2026-07-10 — agents can author empty pages · turns always terminate · backup model · slash commands
+
+**The bug behind the bug (§7.2).** An agent could not write into an *empty* page: `insert_block` and
+`create_table` both required an `anchorId` naming an existing block, and a fresh page has none. Asking a
+new subpage's agent for a table produced `anchor block "…" not found`, forever. `anchorId` is now
+nullable on both ops (`null` = document root: `after` appends, `before` prepends). The
+discover-before-edit guardrail is untouched — `update`/`delete`/`move` still require a `read_block` this
+turn, and `move_block` still requires a real anchor.
+
+**Turns can no longer hang silently (§7.2).** `MAX_TOOL_ITERATIONS` 8 → 16; a 180s wall-clock cap now
+rejects the turn (distinct from a user interrupt, which stays clean); `TurnResult.warnings` finally
+reach `HandleResult` instead of being dropped, so loop exhaustion is reported rather than mimed as a
+truncated reply; a new `tool_result` stream event surfaces per-tool success/failure, so a model can no
+longer claim "done!" over a tool that errored; and a `runTurn` throw now persists an assistant message
+instead of leaving a dangling user turn in the session.
+
+**Session context survives failure (§6).** The orchestrator emits a `session` event *before* the first
+model call, so the client stores the session id even when the turn errors — previously the id only
+arrived on the terminal `reply`, so any failed turn silently orphaned the conversation and the next
+message opened a blank session. `GET /chat/sessions/:id/messages` rehydrates the visible transcript on
+mount.
+
+**Subpages are visible (§8.3).** The page-agent chat now refreshes the sidebar on `page_created` (only
+the Home chat did). `create_subpage` additionally appends a `pageLink` block to the parent's body, and a
+new "New subpage" slash-menu item in the editor does the same thing by hand.
+
+**Backup model (§8.4).** `Workspace.fallbackModel` + a dashboard control. On a retryable provider
+failure (network/stall, 408, 429, 404, 5xx) the gateway emits `model_fallback` and stickily swaps models
+for the rest of the turn. `400`/`401`/`402` propagate — a bad request, bad key, or empty balance fails
+identically on the backup.
+
+**Chat slash commands.** `/clear`, `/compact`, `/help` are handled entirely client-side and never reach
+the model. `/compact` (`POST /chat/sessions/:id/compact`) summarizes the transcript with a **tool-free**
+turn and continues in a fresh session seeded with the recap; the original session is retained.
+
+server 305 tests · web 74 tests · `@milestone0` 24/25 (1 pre-existing pending).
+
+- 2026-07-10 — changed `server/prisma/schema.prisma` (+ migration `workspace_fallback_model`)
+- 2026-07-10 — added `server/src/agent/compact.ts`, `web/src/screens/PageLinkBlock.tsx`
+- 2026-07-10 — changed `server/src/agent/{orchestrator,agentConfig,toolRunner,editController}.ts`
+- 2026-07-10 — changed `server/src/gateway/{modelGateway,openRouterProvider,types}.ts`
+- 2026-07-10 — changed `server/src/doc/{document,types}.ts`, `server/src/server.ts`
+- 2026-07-10 — changed `web/src/lib/{useAgentChat,agentStream,api,blocks,queries}.ts`
+- 2026-07-10 — changed `web/src/screens/{PageEditor,Shell,Dashboard,AgentChatPanel}.tsx`, `web/src/ui.tsx`
 - 2026-07-10 — changed `server/src/gateway/openRouterProvider.ts`
 - 2026-07-10 — changed `web/src/screens/Shell.tsx`
 - 2026-07-10 — changed `web/src/lib/useAgentChat.ts`

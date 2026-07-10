@@ -86,14 +86,26 @@ export class EditController {
       }
     }
     if (op.kind === "insert_block" || op.kind === "move_block") {
-      if (!findBlock(this.doc, op.anchorId)) return `anchor block "${op.anchorId}" not found`;
+      // `move_block` always requires a real anchor (root-relative moves are out of scope).
+      // `insert_block` may use `anchorId: null` to address the document root — used to write into an
+      // empty page. In that case the anchor-existence check is skipped; the document helper
+      // (insertBlock) resolves `null` to root-append/root-prepend.
+      if (op.kind === "move_block") {
+        if (!findBlock(this.doc, op.anchorId)) return `anchor block "${op.anchorId}" not found`;
+      } else if (op.anchorId !== null && !findBlock(this.doc, op.anchorId)) {
+        return `anchor block "${op.anchorId}" not found`;
+      }
     }
     // Structured-table ops: `create_table` references an anchor by id (the discover-before-edit guardrail
     // requires the anchor to be readable as any normal insert), but the table block itself is brand new
-    // and needs no prior read. `add_row` / `add_column` mutate an EXISTING table — they inherit the
-    // discover-before-edit rule (read the table once per turn, then it accepts any number of edits).
+    // and needs no prior read. `create_table` ALSO accepts `anchorId: null` to write into an empty page
+    // (same root-append/prepend semantics as `insert_block`). `add_row` / `add_column` mutate an EXISTING
+    // table — they inherit the discover-before-edit rule (read the table once per turn, then it accepts
+    // any number of edits).
     if (op.kind === "create_table") {
-      if (!findBlock(this.doc, op.anchorId)) return `anchor block "${op.anchorId}" not found`;
+      if (op.anchorId !== null && !findBlock(this.doc, op.anchorId)) {
+        return `anchor block "${op.anchorId}" not found`;
+      }
       if (findBlock(this.doc, op.blockId)) return `block "${op.blockId}" already exists`;
     }
     if (op.kind === "add_row" || op.kind === "add_column" || op.kind === "update_cell") {

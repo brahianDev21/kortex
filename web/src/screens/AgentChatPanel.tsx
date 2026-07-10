@@ -6,7 +6,7 @@
 // per-page panel could show page-scoped hints) without leaking host-specific copy into this component.
 import { useEffect, useRef, useState } from "react";
 import { type AgentChat, type Turn, type Confirmation } from "../lib/useAgentChat";
-import { Button, Spinner, Tag } from "../ui";
+import { Button, Tag, TypingDots } from "../ui";
 
 export function AgentChatPanel({
   chat,
@@ -155,7 +155,7 @@ function Bubble({ turn }: { turn: Turn }): JSX.Element {
         }
       >
         {emptyStreaming ? (
-          <Spinner label={turn.tool ? `using ${turn.tool}…` : "thinking…"} />
+          <TypingDots label={turn.tool ? `using ${turn.tool}…` : "thinking…"} />
         ) : (
           <>
             {turn.text}

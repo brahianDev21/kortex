@@ -39,7 +39,11 @@ export type StreamEvent =
   | { type: "text"; delta: string }
   | { type: "tool_call"; toolCall: ToolCall }
   | { type: "usage"; tokensIn: number; tokensOut: number; costUsd: number }
-  | { type: "done"; finishReason: string };
+  | { type: "done"; finishReason: string }
+  /** A tool's result, surfaced by the gateway after `toolRunner` resolves (SPEC §7.2). */
+  | { type: "tool_result"; id: string; name: string; ok: boolean; preview: string }
+  /** The gateway swapped to a fallback model mid-turn (e.g. primary errored). */
+  | { type: "model_fallback"; from: string; to: string; reason: string };
 
 export interface StreamChatParams {
   model: string;

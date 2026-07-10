@@ -90,8 +90,28 @@ function plainToInline(text: string | undefined, bold = false): BNInline[] {
 
 // --- BlockNote → Doc (save) ----------------------------------------------
 
+/** Read a `pageLink`'s identity out of either shape: the Doc props the agent writes, or BlockNote props. */
+function readPageLink(props: Record<string, unknown> | undefined, fallbackText?: string): {
+  pageId: string;
+  title: string;
+} {
+  const pageId = typeof props?.pageId === "string" ? props.pageId : "";
+  const title =
+    typeof props?.title === "string" && props.title ? props.title : fallbackText || "Untitled";
+  return { pageId, title };
+}
+
 export function blockNoteToDoc(blocks: readonly BNBlock[]): Doc {
   return blocks.map((bn) => {
+    // `pageLink` carries its identity in top-level `props` (that's the shape the server's
+    // `create_subpage` writes). Stashing it under `bnProps` like every other block would bury
+    // `pageId` one level down and break the next load, so it round-trips flat, with `text` mirroring
+    // the title so the agent's outline shows the link by name.
+    if (bn.type === "pageLink") {
+      const { pageId, title } = readPageLink(bn.props);
+      return { id: bn.id, type: "pageLink", text: title, props: { pageId, title } };
+    }
+
     const text = inlineToPlain(bn.content);
     const props: Record<string, unknown> = {
       bnType: bn.type,
@@ -115,6 +135,13 @@ export function docToBlockNote(doc: Doc): BNBlock[] {
     // user-created table round-trips through the Doc shape. This keeps user and agent paths identical.
     if (block.type === "table") {
       return { id: block.id, type: "table", props: {}, content: buildTableContent(stash) };
+    }
+
+    // Mirror of the save path above: rebuild the link from flat props, falling back to `text` for a
+    // title if an agent rewrote the block's text without touching props.
+    if (block.type === "pageLink") {
+      const { pageId, title } = readPageLink(stash, block.text);
+      return { id: block.id, type: "pageLink", props: { pageId, title } };
     }
 
     const inline = stash.inline as BNInline[] | null | undefined;

@@ -118,9 +118,17 @@ function clone(doc: Doc): Doc {
 
 export function insertBlock(
   doc: Doc,
-  args: { block: Block; anchorId: string; position: InsertPosition }
+  args: { block: Block; anchorId: string | null; position: InsertPosition }
 ): Doc {
   const next = clone(doc);
+  // A null anchor targets the document root (used to write into an EMPTY page).
+  // `null` + "before" → prepend; `null` + "after" → append. This is NOT index-based addressing;
+  // the agent never reads by index (SPEC §7.2).
+  if (args.anchorId === null) {
+    const index = args.position === "before" ? 0 : next.length;
+    next.splice(index, 0, structuredClone(args.block));
+    return next;
+  }
   const at = locate(next, args.anchorId);
   if (!at) throw new Error(`insert_block: anchor block "${args.anchorId}" not found`);
   const index = args.position === "before" ? at.index : at.index + 1;

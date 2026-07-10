@@ -3,7 +3,7 @@
 // ModelGateway tool loop, which routes tool calls through the EditController. Proves the
 // discover-before-edit guardrail forces a read, the edit then applies transactionally with one
 // PageRevision, and usage is logged — with no live model.
-import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
 import { prisma } from "../db.js";
 import { createPage, getPageContent } from "../pageRepo.js";
 import { EditController } from "./editController.js";
@@ -100,5 +100,69 @@ describe("agent edit loop through the gateway (Milestone 0 go/no-go)", () => {
     const rev = await prisma.pageRevision.findFirst({ where: { pageId: page.id } });
     expect(rev?.author).toBe("agent");
     expect(await prisma.usageRecord.count()).toBe(4);
+  });
+});
+
+describe("create_table schema: anchorId is optional and coerces correctly", () => {
+  // Helper: invoke the tool runner with a single create_table call and capture what the controller
+  // received. We spy on `applyBatch` so the test verifies the SHAPE of the op sent down the wire, not
+  // only the side effect.
+  const captureOp = async (
+    args: Record<string, unknown>
+  ): Promise<unknown> => {
+    const page = await createPage({ title: "Empty", content: [] });
+    const ctrl = new EditController();
+    await ctrl.load(page.id);
+    const spy = vi.spyOn(ctrl, "applyBatch");
+    const run = makeToolRunner(ctrl, page.id);
+    const out = await run({
+      id: "tt",
+      name: "create_table",
+      arguments: args,
+    } as ToolCall);
+    expect(spy).toHaveBeenCalledTimes(1);
+    const sent = spy.mock.calls[0]?.[1] as unknown[];
+    return { sent, out };
+  };
+
+  it("omitted anchorId becomes null (NOT the string 'undefined') and appends to an empty page", async () => {
+    const { sent, out } = (await captureOp({
+      blockId: "t1",
+      // anchorId intentionally absent
+      position: "after",
+      columns: [{ id: "c1", name: "A" }],
+      rows: [],
+    })) as { sent: unknown[]; out: string };
+    const op = sent[0] as { kind: string; anchorId: string | null; position: string; blockId: string };
+    expect(op.kind).toBe("create_table");
+    expect(op.anchorId).toBeNull(); // not "undefined", not "" — null is the sentinel
+    expect(op.position).toBe("after");
+    expect(op.blockId).toBe("t1");
+    // The runner replied with the new table id.
+    expect(out).toContain('"tableId":"t1"');
+  });
+
+  it("explicit anchorId is forwarded as a real string", async () => {
+    const { sent } = (await captureOp({
+      blockId: "t2",
+      anchorId: "b_02",
+      position: "after",
+      columns: [{ id: "c1", name: "A" }],
+      rows: [],
+    })) as { sent: unknown[] };
+    const op = sent[0] as { anchorId: string };
+    expect(op.anchorId).toBe("b_02");
+  });
+
+  it("missing position defaults to 'after' (root append)", async () => {
+    const { sent } = (await captureOp({
+      blockId: "t3",
+      anchorId: null,
+      // position intentionally absent
+      columns: [{ id: "c1", name: "A" }],
+      rows: [],
+    })) as { sent: unknown[] };
+    const op = sent[0] as { position: string };
+    expect(op.position).toBe("after");
   });
 });

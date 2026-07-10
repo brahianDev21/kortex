@@ -18,7 +18,7 @@ beforeAll(async () => {
   // Provide a single workspace so the fallback model is stable across tests.
   await prisma.workspace.deleteMany();
   await prisma.workspace.create({
-    data: { paletteId: "graphite", defaultModel: "openai/gpt-4o" },
+    data: { paletteId: "graphite", defaultModel: "openai/gpt-4o", fallbackModel: null },
   });
 });
 beforeEach(async () => {

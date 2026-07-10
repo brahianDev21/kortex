@@ -31,6 +31,12 @@ export interface AgentConfig {
   systemPrompt: string;
   tools: ToolDef[];
   model: string;
+  /**
+   * Workspace-level backup model — applied even when this agent specifies its own `model`. The
+   * gateway emits a `model_fallback` event and stickily switches if the chosen model errors
+   * retryably. Null/undefined = no fallback configured.
+   */
+  fallbackModel?: string | null;
   /** "master" sentinel or the page AgentProfile id — tags UsageRecords + assistant messages. */
   agentProfileId: string;
   /** Human label for the floating assistant, e.g. "Finance agent" / "master agent". */
@@ -75,9 +81,17 @@ export const createPageTool: ToolDef = {
   },
 };
 
-async function getDefaultModel(): Promise<string> {
+export async function getDefaultModel(): Promise<string> {
   const ws = await prisma.workspace.findFirst();
   return ws?.defaultModel ?? FALLBACK_MODEL;
+}
+
+/** Workspace-level backup model — null when none is configured. Always applied regardless of which
+ *  agent's profile picks the primary model (a page agent with its own `model` still inherits this
+ *  for the fallback slot). The gateway is the one that decides when to engage it. */
+export async function getFallbackModel(): Promise<string | null> {
+  const ws = await prisma.workspace.findFirst();
+  return ws?.fallbackModel ?? null;
 }
 
 /** Flatten the page tree into a stable, depth-marked list for prompts. */
@@ -104,10 +118,11 @@ export async function activeAgentLabel(pageId?: string | null): Promise<string> 
 
 /** Config for the master agent: routing only, aware of the current page list + owning agents. */
 export async function buildMasterConfig(): Promise<AgentConfig> {
-  const [tree, profiles, model] = await Promise.all([
+  const [tree, profiles, model, fallbackModel] = await Promise.all([
     listTree(),
     listAgentProfiles(),
     getDefaultModel(),
+    getFallbackModel(),
   ]);
   const byId = new Map(profiles.map((p) => [p.id, p]));
 
@@ -131,6 +146,7 @@ export async function buildMasterConfig(): Promise<AgentConfig> {
     systemPrompt,
     tools: [routeToPageTool, createPageTool],
     model,
+    fallbackModel,
     agentProfileId: MASTER_AGENT_ID,
     label: "master agent",
   };
@@ -182,6 +198,12 @@ export function composePageAgentSystemPrompt(
       "apply changes with apply_edits (all-or-nothing)."
   );
 
+  lines.push(
+    "\nIf the page is empty (no blocks yet), insert with `anchorId: null` — that addresses the document " +
+      "root (`null` + \"after\" appends, `null` + \"before\" prepends). The discover-before-edit guardrail " +
+      "still applies to any block you update/delete/move."
+  );
+
   return lines.join("\n");
 }
 
@@ -202,7 +224,10 @@ export async function buildPageAgentConfig(
   const tools = [...editingTools, ...destructiveToolDefs].filter((t) =>
     profile.allowedTools.includes(t.name)
   );
-  const model = profile.model ?? (await getDefaultModel());
+  const [model, fallbackModel] = await Promise.all([
+    Promise.resolve(profile.model ?? (await getDefaultModel())),
+    getFallbackModel(),
+  ]);
 
   const composedPrompt = composePageAgentSystemPrompt(page, profile);
   // The outline is DATA (§11.2). It must stay inside the `<page_outline untrusted-data>` delimiter so the
@@ -219,6 +244,7 @@ export async function buildPageAgentConfig(
     systemPrompt,
     tools,
     model,
+    fallbackModel,
     agentProfileId: profile.id,
     label: `${profile.name} agent`,
     ...(profile.temperature !== undefined ? { temperature: profile.temperature } : {}),

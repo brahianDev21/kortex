@@ -78,3 +78,30 @@ export function Spinner({ label }: { label?: string }): JSX.Element {
     </span>
   );
 }
+
+/**
+ * The "agent is thinking" indicator shown inside an empty streaming bubble. Three dots fade in and
+ * out in sequence — quieter than a spinner, reads as a conversation pause. Stagger is applied via
+ * `animation-delay` so the three dots wave rather than blink in lockstep.
+ */
+export function TypingDots({ label }: { label?: string }): JSX.Element {
+  return (
+    <span className="inline-flex items-center gap-2 text-sm text-muted" role="status">
+      <span className="inline-flex items-center gap-1" aria-hidden="true">
+        <span
+          className="h-1.5 w-1.5 animate-pulse rounded-full bg-muted"
+          style={{ animationDelay: "0ms" }}
+        />
+        <span
+          className="h-1.5 w-1.5 animate-pulse rounded-full bg-muted"
+          style={{ animationDelay: "180ms" }}
+        />
+        <span
+          className="h-1.5 w-1.5 animate-pulse rounded-full bg-muted"
+          style={{ animationDelay: "360ms" }}
+        />
+      </span>
+      {label}
+    </span>
+  );
+}

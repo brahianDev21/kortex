@@ -168,6 +168,113 @@ describe("section lock + interrupt (SPEC §7.2)", () => {
 // discover-before-edit rule on the target table, and the whole batch is still atomic — one batch, one
 // revision, all-or-nothing.
 
+describe("null anchor writes into an empty page (root append / prepend)", () => {
+  it("insert_block with anchorId:null into an empty doc — position 'after' appends", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([]); // EMPTY page
+    ctrl.beginTurn();
+    ctrl.applyBatchInMemory([
+      { kind: "insert_block", block: { id: "h", type: "h1", text: "Title" }, anchorId: null, position: "after" },
+      { kind: "insert_block", block: { id: "p", type: "paragraph", text: "Body" }, anchorId: null, position: "after" },
+    ]);
+    expect(ctrl.getDoc().map((b) => b.id)).toEqual(["h", "p"]);
+  });
+
+  it("insert_block with anchorId:null into an empty doc — position 'before' prepends", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([]);
+    ctrl.beginTurn();
+    ctrl.applyBatchInMemory([
+      { kind: "insert_block", block: { id: "first", type: "paragraph", text: "1" }, anchorId: null, position: "before" },
+      { kind: "insert_block", block: { id: "second", type: "paragraph", text: "2" }, anchorId: null, position: "before" },
+    ]);
+    expect(ctrl.getDoc().map((b) => b.id)).toEqual(["second", "first"]);
+  });
+
+  it("create_table with anchorId:null into an empty doc creates a root-level table", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([]);
+    ctrl.beginTurn();
+    ctrl.applyBatchInMemory([
+      {
+        kind: "create_table",
+        blockId: "t_new",
+        anchorId: null,
+        position: "after",
+        props: {
+          columns: [{ id: "c1", name: "Item" }],
+          rows: [{ id: "r1", cells: { c1: "x" } }],
+        },
+      },
+    ]);
+    const doc = ctrl.getDoc();
+    expect(doc).toHaveLength(1);
+    expect(doc[0]?.id).toBe("t_new");
+    expect(doc[0]?.type).toBe("table");
+  });
+
+  it("create_table with anchorId:null prepends to root when position is 'before'", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([{ id: "h", type: "h1", text: "Existing" }]);
+    ctrl.beginTurn();
+    ctrl.applyBatchInMemory([
+      {
+        kind: "create_table",
+        blockId: "t_first",
+        anchorId: null,
+        position: "before",
+        props: { columns: [{ id: "c1", name: "A" }], rows: [] },
+      },
+    ]);
+    expect(ctrl.getDoc().map((b) => b.id)).toEqual(["t_first", "h"]);
+  });
+
+  it("preserves batch atomicity — a mixed batch with a bad op still rolls everything back", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([]); // empty
+    ctrl.beginTurn();
+    expect(() =>
+      ctrl.applyBatchInMemory([
+        // good: append a heading to the empty root
+        { kind: "insert_block", block: { id: "h", type: "h1", text: "Title" }, anchorId: null, position: "after" },
+        // bad: targets a non-existent block in a non-empty doc — would throw on validate
+        { kind: "update_block", id: "ghost", patch: { text: "x" } },
+      ])
+    ).toThrow(BatchRejected);
+    // Nothing applied — atomic batch.
+    expect(ctrl.getDoc()).toEqual([]);
+  });
+
+  it("guardrail still rejects update_block on an unread id when other ops pass (null anchor)", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([{ id: "only", type: "paragraph", text: "x" }]);
+    ctrl.beginTurn();
+    expect(() =>
+      ctrl.applyBatchInMemory([
+        // valid: append a brand-new block via null anchor
+        { kind: "insert_block", block: { id: "new", type: "paragraph", text: "n" }, anchorId: null, position: "after" },
+        // invalid: update_block on an unread id — guardrail still fires
+        { kind: "update_block", id: "only", patch: { text: "edited" } },
+      ])
+    ).toThrow(/not read this turn/);
+    // The insert is rolled back along with the failed op — atomicity preserved.
+    expect(ctrl.getDoc()).toEqual([{ id: "only", type: "paragraph", text: "x" }]);
+  });
+
+  it("move_block still requires a real anchor (root-relative moves are out of scope)", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([{ id: "a", type: "paragraph", text: "a" }]);
+    ctrl.beginTurn();
+    ctrl.readBlock("a");
+    expect(() =>
+      // anchorId:null is type-rejected at compile time and semantically disallowed — guardrail throws.
+      ctrl.applyBatchInMemory([
+        { kind: "move_block", id: "a", anchorId: null as unknown as string, position: "after" },
+      ])
+    ).toThrow();
+  });
+});
+
 describe("structured tables via apply_edits (SPEC §7.1)", () => {
   it("create_table + add_row + add_column compose into one batch and one revision", async () => {
     const page = await createPage({ content: fixture() });

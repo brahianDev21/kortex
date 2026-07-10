@@ -72,6 +72,37 @@ describe("AgentOrchestrator (master-agent-chat)", () => {
     expect(await prisma.pageRevision.count()).toBe(0);
   });
 
+  it("emits a session frame before any model call so errored turns still leave a usable session id", async () => {
+    const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("hi")] });
+    const gateway = gatewayWith(provider);
+    // Track the order between orchestrator-emitted events and the first gateway call so the test
+    // asserts the *contract* (session ships first), not just the frame's existence.
+    const order: string[] = [];
+    const realRunTurn = gateway.runTurn.bind(gateway);
+    gateway.runTurn = async (req, onEvent) => {
+      order.push("gateway.runTurn");
+      return realRunTurn(req, onEvent);
+    };
+    const orch = new AgentOrchestrator(gateway);
+
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    await orch.handleUserMessage({ text: "hi" }, (e) => {
+      order.push(`event:${e.type}`);
+      events.push(e as { type: string });
+    });
+
+    const sessionEvents = events.filter((e) => e.type === "session");
+    expect(sessionEvents).toHaveLength(1);
+    expect(sessionEvents[0]?.sessionId).toBeTruthy();
+    // The session id must equal what the turn ultimately committed — that's the continuity contract.
+    const stored = await prisma.chatSession.findFirst();
+    expect(stored).not.toBeNull();
+    const persistedMsgs = await listMessages(stored!.id);
+    expect(persistedMsgs[0]?.sessionId).toBe(sessionEvents[0]?.sessionId);
+    // Must have been emitted BEFORE the first gateway call (the whole point of this frame).
+    expect(order.indexOf("event:session")).toBeLessThan(order.indexOf("gateway.runTurn"));
+  });
+
   it("master routes a request to the page agent, which edits the page", async () => {
     const finance = await createAgentProfile({
       name: "Finance",
@@ -233,6 +264,13 @@ describe("AgentOrchestrator (master-agent-chat)", () => {
     expect(sub?.agentProfileId).toBe(finance.id);
     const created = events.find((e) => e.type === "page_created");
     expect(created?.pageId).toBe(sub?.id);
+    // The new subpage is also surfaced in the parent's body as a `pageLink` block appended to the end
+    // (not just in the sidebar tree).
+    const parentDoc = await getPageContent(page.id);
+    const link = parentDoc?.find((b) => b.type === "pageLink");
+    expect(link).toBeDefined();
+    expect(link?.props).toMatchObject({ pageId: sub?.id, title: "Q1 budget" });
+    expect(parentDoc?.at(-1)?.id).toBe(link?.id);
   });
 
   it("is reactive: with no user message, no model call and no usage happen", async () => {
@@ -303,6 +341,54 @@ describe("AgentOrchestrator (master-agent-chat)", () => {
     // the halted turn's (empty) assistant message is still committed to history
     const msgs = await listMessages(result.sessionId);
     expect(msgs.map((m) => m.role)).toEqual(["user", "assistant"]);
+  });
+
+  it("persists an assistant error message when runTurn throws (no dangling turn) and rethrows", async () => {
+    // A gateway that always rejects, so the orchestrator's try/catch fires.
+    const gateway = new ModelGateway({
+      provider: new MockProvider({ capabilities: FULL, turns: [textTurn("ignored")] }),
+      getApiKey: async () => "k",
+      recordUsage,
+      logger: { warn: () => {} },
+    });
+    // Stub runTurn to throw deterministically.
+    gateway.runTurn = async () => {
+      throw new Error("turn wall-clock exceeded");
+    };
+    const orch = new AgentOrchestrator(gateway);
+
+    await expect(orch.handleUserMessage({ text: "hi" })).rejects.toThrow(/wall-clock/);
+
+    // The session must have BOTH a user message AND an assistant error message — never a dangling
+    // user message with no assistant follow-up.
+    const sessions = await prisma.chatSession.findMany();
+    expect(sessions).toHaveLength(1);
+    const msgs = await listMessages(sessions[0]!.id);
+    expect(msgs.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(msgs[1]!.content).toMatch(/^Error: /);
+    expect(msgs[1]!.content).toContain("wall-clock");
+  });
+
+  it("threads warnings from the gateway to HandleResult and substitutes them into the reply text", async () => {
+    // 17 tool-call turns ⇒ the gateway emits a "loop exceeded" warning and the orchestrator
+    // substitutes the warning text as the visible reply (since finalText is empty).
+    const loopingTurn: StreamEvent[] = [
+      { type: "tool_call", toolCall: { id: "l", name: "noop", arguments: {} } },
+      { type: "usage", tokensIn: 1, tokensOut: 1, costUsd: 0 },
+      { type: "done", finishReason: "tool_calls" },
+    ];
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: Array.from({ length: 17 }, () => loopingTurn),
+    });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const result = await orch.handleUserMessage({ text: "loop me" });
+
+    expect(result.warnings.length).toBeGreaterThan(0);
+    expect(result.reply).toMatch(/exceeded \d+ iterations/);
+    const msgs = await listMessages(result.sessionId);
+    expect(msgs[1]!.content).toMatch(/exceeded \d+ iterations/);
   });
 
   it("enforces least privilege: a page agent without apply_edits cannot mutate the page", async () => {

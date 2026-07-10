@@ -95,6 +95,30 @@ describe("insert / move address by id, not position", () => {
     expect(ids.indexOf("b_06")).toBe(ids.indexOf("b_01") + 1);
     expect(after.filter((b) => b.id === "b_06")).toHaveLength(1); // moved, not duplicated
   });
+  it("appends to the document root when anchorId is null + position 'after'", () => {
+    const empty: Doc = [];
+    const a = insertBlock(empty, { block: { id: "a", type: "h1", text: "A" }, anchorId: null, position: "after" });
+    const b = insertBlock(a, { block: { id: "b", type: "paragraph", text: "B" }, anchorId: null, position: "after" });
+    expect(b.map((bl) => bl.id)).toEqual(["a", "b"]);
+  });
+  it("prepends to the document root when anchorId is null + position 'before'", () => {
+    const empty: Doc = [];
+    const a = insertBlock(empty, { block: { id: "a", type: "h1", text: "A" }, anchorId: null, position: "before" });
+    const b = insertBlock(a, { block: { id: "b", type: "paragraph", text: "B" }, anchorId: null, position: "before" });
+    expect(b.map((bl) => bl.id)).toEqual(["b", "a"]); // newest first
+  });
+  it("null anchor on a non-empty doc still addresses the root (not an index)", () => {
+    const doc: Doc = [
+      { id: "x1", type: "paragraph", text: "first" },
+      { id: "x2", type: "paragraph", text: "second" },
+    ];
+    const appended = insertBlock(doc, {
+      block: { id: "x_new", type: "paragraph", text: "new" },
+      anchorId: null,
+      position: "after",
+    });
+    expect(appended.map((b) => b.id)).toEqual(["x1", "x2", "x_new"]);
+  });
 });
 
 describe("deleteBlock", () => {

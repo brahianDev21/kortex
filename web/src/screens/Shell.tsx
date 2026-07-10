@@ -69,7 +69,11 @@ export function Shell({ status }: { status: OnboardingStatus }): JSX.Element {
         {view.kind === "trash" && <TrashPanel />}
         {view.kind === "page" &&
           (selectedPage ? (
-            <PageEditor page={selectedPage} onRenamed={() => void invalidateTree()} />
+            <PageEditor
+              page={selectedPage}
+              onRenamed={() => void invalidateTree()}
+              onOpenPage={(id) => setView({ kind: "page", id })}
+            />
           ) : treeQ.isFetching ? (
             <div className="grid h-full place-items-center">
               <Spinner label="Opening…" />

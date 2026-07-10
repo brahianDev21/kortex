@@ -577,6 +577,7 @@ describe("Onboarding routes (SPEC §8.1, §9)", () => {
       onboarded: false,
       paletteId: null,
       defaultModel: null,
+      fallbackModel: null,
       hasModelKey: false,
     });
     await oapp.close();

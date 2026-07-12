@@ -86,3 +86,8 @@ web editor + tree + onboarding + revision/trash UI, master agent + tool registry
   the minimum interactions, prefer targeted `find`/console reads over full-page reads/screenshots, don't
   call `tabs_context_mcp` reflexively at session start, and **`/compact` afterward** to flush results.
 - Open name question: "Kortex" is a working title (§15).
+- **Local-personal additions are gitignored.** Files matching `server/prisma/seed.local.ts`
+  and any future `*.local.ts` siblings hold this developer's working data (personal seed
+  tasks, scratch scripts). Do NOT commit them, do NOT mention them in PRs/CHANGELOG, do
+  NOT propose them as a "fix" when they appear untracked. If asked to add a personal
+  script, mirror it under `*.local.*` and update `server/.gitignore`.

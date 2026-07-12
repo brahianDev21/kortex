@@ -4,6 +4,11 @@ All notable changes to Kortex are documented here (auto-appended by the `changel
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
+- 2026-07-12 — changed `CLAUDE.md`
+- 2026-07-12 — changed `server/package.json`
+- 2026-07-12 — changed `server/.gitignore`
+- 2026-07-12 — changed `server/prisma/seed.local.ts`
+- 2026-07-12 — changed `server/prisma/seed.ts`
 - 2026-07-10 — changed `CLAUDE.md`
 - 2026-07-10 — changed `web/src/screens/WidgetsPanel.test.tsx`
 - 2026-07-10 — changed `web/src/screens/WidgetsPanel.tsx`

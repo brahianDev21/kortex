@@ -4,6 +4,10 @@ All notable changes to Kortex are documented here (auto-appended by the `changel
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
+- 2026-07-16 — changed `web/src/screens/AgentChatPanel.test.tsx`
+- 2026-07-16 — changed `web/src/screens/AgentChatPanel.tsx`
+- 2026-07-16 — changed `web/src/lib/useSpeech.test.ts`
+- 2026-07-16 — changed `web/src/lib/useSpeech.ts`
 - 2026-07-13 — changed `web/src/screens/GymRoutineBlock.test.tsx`
 - 2026-07-13 — changed `web/src/lib/blocks.test.ts`
 - 2026-07-13 — changed `web/src/lib/blocks.ts`

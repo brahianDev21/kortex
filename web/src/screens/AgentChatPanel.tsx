@@ -4,8 +4,9 @@
 // the caller wires the actual chat state via the `chat` prop (an `AgentChat` from `useAgentChat`).
 // `emptyState` lets the host swap in its own welcome card (e.g. Home shows the master-agent intro, a
 // per-page panel could show page-scoped hints) without leaking host-specific copy into this component.
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { type AgentChat, type Turn, type Confirmation } from "../lib/useAgentChat";
+import { useSpeech } from "../lib/useSpeech";
 import { Button, Tag, TypingDots } from "../ui";
 
 export function AgentChatPanel({
@@ -20,6 +21,13 @@ export function AgentChatPanel({
   const { turns, confirmations, streaming, send, interrupt, resolve, clearSession } = chat;
   const [draft, setDraft] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
+
+  // Voice dictation (SPEC §8.6). Each finalized chunk is appended to the draft; the user still reviews
+  // and sends it by hand — nothing reaches the agent unspoken-for.
+  const appendTranscript = useCallback((text: string) => {
+    setDraft((d) => (d ? `${d} ${text}` : text));
+  }, []);
+  const speech = useSpeech({ onFinal: appendTranscript });
 
   // Follow the tail as tokens stream in and as new turns / confirmations arrive.
   useEffect(() => {
@@ -67,6 +75,19 @@ export function AgentChatPanel({
             placeholder={placeholder ?? "Ask your workspace to do something…"}
             className="max-h-40 flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-text placeholder:text-faint focus:outline-none"
           />
+          {speech.supported && (
+            <button
+              type="button"
+              onClick={() => (speech.listening ? speech.stop() : speech.start())}
+              aria-label={speech.listening ? "Stop voice input" : "Start voice input"}
+              aria-pressed={speech.listening}
+              className={`shrink-0 rounded p-2 transition-colors ${
+                speech.listening ? "text-accent animate-pulse" : "text-faint hover:text-text"
+              }`}
+            >
+              <MicIcon />
+            </button>
+          )}
           {streaming ? (
             <Button variant="ghost" onClick={interrupt} className="shrink-0">
               Stop
@@ -79,9 +100,11 @@ export function AgentChatPanel({
         </div>
         <div className="mx-auto mt-2 flex max-w-2xl items-center justify-between px-1">
           <p className="font-mono text-[0.7rem] text-faint">
-            {pending.length > 0
-              ? `${pending.length} action${pending.length > 1 ? "s" : ""} awaiting your confirmation`
-              : "Enter to send · Shift+Enter for a new line"}
+            {speech.listening
+              ? `listening…${speech.interim ? ` ${speech.interim}` : ""}`
+              : pending.length > 0
+                ? `${pending.length} action${pending.length > 1 ? "s" : ""} awaiting your confirmation`
+                : "Enter to send · Shift+Enter for a new line"}
           </p>
           {turns.length > 0 && (
             <button
@@ -129,6 +152,20 @@ function ConfirmCard({
         </div>
       )}
     </div>
+  );
+}
+
+function MicIcon(): JSX.Element {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" strokeWidth="1.8" />
+      <path
+        d="M5 11a7 7 0 0 0 14 0M12 18v3"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+    </svg>
   );
 }
 

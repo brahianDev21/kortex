@@ -5,6 +5,8 @@ import {
   type ImportCommitPayload,
   type ImportPreviewPayload,
   type ImportRequest,
+  type TaskInput,
+  type TaskListParams,
   type UsageRange,
 } from "./api";
 
@@ -126,6 +128,44 @@ export function useDeleteAgent() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
+  });
+}
+
+// --- Tasks (global to-do store) ------------------------------------------
+
+/** Tasks for a task database, scoped by `type` and (for calendar views) a due-date range. The params
+ *  are part of the key so each view/range window caches separately. */
+export function useTasks(params: TaskListParams) {
+  return useQuery({ queryKey: ["tasks", params], queryFn: () => api.listTasks(params) });
+}
+
+/** After any task write, invalidate every cached task window (prefix match on `["tasks"]`). */
+function useInvalidateTasks() {
+  const queryClient = useQueryClient();
+  return () => queryClient.invalidateQueries({ queryKey: ["tasks"] });
+}
+
+export function useCreateTask() {
+  const invalidate = useInvalidateTasks();
+  return useMutation({
+    mutationFn: (input: TaskInput) => api.createTask(input),
+    onSuccess: () => void invalidate(),
+  });
+}
+
+export function useUpdateTask() {
+  const invalidate = useInvalidateTasks();
+  return useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: TaskInput }) => api.updateTask(id, patch),
+    onSuccess: () => void invalidate(),
+  });
+}
+
+export function useDeleteTask() {
+  const invalidate = useInvalidateTasks();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteTask(id),
+    onSuccess: () => void invalidate(),
   });
 }
 

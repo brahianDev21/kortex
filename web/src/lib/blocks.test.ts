@@ -228,3 +228,121 @@ describe("pageLink round-trip", () => {
     expect(block!.props).toEqual({ pageId: "", title: "Untitled" });
   });
 });
+
+// --- taskDatabase ----------------------------------------------------------
+// Like pageLink, it round-trips FLAT: its only state is `dbType` (the tasks live in the global /tasks
+// store, not in Page.content). `text` mirrors the type so the agent's outline names it.
+
+describe("taskDatabase round-trip", () => {
+  it("survives a save/load cycle preserving dbType, with a mirrored text label", () => {
+    const bn: BNBlock[] = [{ id: "td1", type: "taskDatabase", props: { dbType: "general" } }];
+    const saved = blockNoteToDoc(bn);
+    expect(saved[0]).toMatchObject({
+      id: "td1",
+      type: "taskDatabase",
+      text: "Task database (general)",
+      props: { dbType: "general" },
+    });
+    expect(saved[0]!.props).not.toHaveProperty("bnProps");
+
+    const back = docToBlockNote(saved);
+    expect(back[0]).toMatchObject({ id: "td1", type: "taskDatabase", props: { dbType: "general" } });
+    // Second cycle is stable.
+    expect(blockNoteToDoc(docToBlockNote(saved) as BNBlock[])).toEqual(saved);
+  });
+
+  it("defaults dbType to 'general' when missing or blank", () => {
+    const [fromEmpty] = docToBlockNote([{ id: "td2", type: "taskDatabase" }]);
+    expect(fromEmpty!.props).toEqual({ dbType: "general" });
+    const saved = blockNoteToDoc([{ id: "td3", type: "taskDatabase", props: { dbType: "" } }]);
+    expect(saved[0]!.props).toEqual({ dbType: "general" });
+  });
+});
+
+// --- gymRoutine ----------------------------------------------------------
+// Like pageLink + taskDatabase, `gymRoutine` round-trips FLAT — its rows live inside the block's
+// `props.rows`. `text` mirrors a per-day breakdown so the agent's outline shows what's inside
+// without having to parse JSON.
+
+describe("gymRoutine round-trip", () => {
+  const sampleRows = [
+    { id: "r1", name: "Bench press", sets: "3", reps: "5-8", rest: "3 min", notes: "", day: "Push 1" },
+    { id: "r2", name: "Skull crusher z bar", sets: "4", reps: "10-12", rest: "2 min", notes: "", day: "Push 1" },
+    { id: "r3", name: "Pull-ups", sets: "4", reps: "8-10", rest: "2 min", notes: "", day: "Pull 1" },
+  ];
+
+  it("survives a save/load cycle preserving rows, with a mirrored text label", () => {
+    const bn: BNBlock[] = [{ id: "g1", type: "gymRoutine", props: { rows: sampleRows } }];
+    const saved = blockNoteToDoc(bn);
+    expect(saved[0]).toMatchObject({ id: "g1", type: "gymRoutine" });
+    expect(saved[0]!.props).toEqual({ rows: sampleRows });
+    expect(saved[0]!.props).not.toHaveProperty("bnProps");
+    expect(saved[0]!.text).toMatch(/^Gym routine · 3 exercises · /);
+    expect(saved[0]!.text).toContain("Push 1 (2)");
+    expect(saved[0]!.text).toContain("Pull 1 (1)");
+
+    const back = docToBlockNote(saved);
+    expect(back[0]).toMatchObject({ id: "g1", type: "gymRoutine" });
+    expect(back[0]!.props).toEqual({ rows: sampleRows });
+
+    // Second cycle is stable (no agent-edit-vs-stash fallback fires).
+    expect(blockNoteToDoc(docToBlockNote(saved) as BNBlock[])).toEqual(saved);
+  });
+
+  it("rebuilds an empty-row block as still-empty rows (no throw, no undefined)", () => {
+    const [fromDoc] = docToBlockNote([{ id: "g2", type: "gymRoutine", props: { rows: [] } }]);
+    expect(fromDoc?.type).toBe("gymRoutine");
+    expect(fromDoc?.props).toEqual({ rows: [] });
+  });
+
+  it("drops malformed rows silently rather than letting them reach the renderer", () => {
+    const bn: BNBlock[] = [
+      {
+        id: "g3",
+        type: "gymRoutine",
+        // row 1 missing `id` (dropped), row 2's `sets` is a number not a string (kept, `sets` empty),
+        // row 3 has an extra unknown field (dropped on save by the JSON shape).
+        props: { rows: [
+          { name: "no id" },
+          { id: "valid", name: "Bench", sets: 5, reps: "5-8", rest: "3 min", notes: "", day: "Push 1" },
+          { id: "ok", name: "Skull", sets: "4", reps: "10-12", rest: "2 min", notes: "", day: "Push 1", extra: "ignored" },
+        ] },
+      },
+    ];
+    const saved = blockNoteToDoc(bn);
+    const rows = (saved[0]!.props as { rows: Array<Record<string, unknown>> }).rows;
+    expect(rows).toHaveLength(2);
+    // The shape contract: only fields we know about, with the right types.
+    expect(rows[0]).toEqual({
+      id: "valid",
+      name: "Bench",
+      sets: "",                 // numeric `5` got dropped (not coerced) — strings only
+      reps: "5-8",
+      rest: "3 min",
+      notes: "",
+      day: "Push 1",
+    });
+    expect(rows[1]).toEqual({
+      id: "ok",
+      name: "Skull",
+      sets: "4",
+      reps: "10-12",
+      rest: "2 min",
+      notes: "",
+      day: "Push 1",
+    });
+  });
+
+  it("handles a block whose rows prop is missing or non-array", () => {
+    const [fromMissing] = docToBlockNote([{ id: "g4", type: "gymRoutine" }]);
+    expect(fromMissing!.props).toEqual({ rows: [] });
+
+    const [fromJunk] = docToBlockNote([{ id: "g5", type: "gymRoutine", props: { rows: "nope" } }]);
+    expect(fromJunk!.props).toEqual({ rows: [] });
+  });
+
+  it("text label for an empty block is the empty-state phrase", () => {
+    const saved = blockNoteToDoc([{ id: "g6", type: "gymRoutine", props: { rows: [] } }]);
+    expect(saved[0]!.text).toBe("Gym routine · empty");
+  });
+});

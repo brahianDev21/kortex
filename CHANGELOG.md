@@ -4,11 +4,18 @@ All notable changes to Kortex are documented here (auto-appended by the `changel
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
+- 2026-07-13 — changed `web/src/screens/GymRoutineBlock.test.tsx`
+- 2026-07-13 — changed `web/src/lib/blocks.test.ts`
+- 2026-07-13 — changed `web/src/lib/blocks.ts`
+- 2026-07-13 — changed `web/src/screens/PageEditor.tsx`
+- 2026-07-13 — changed `web/src/screens/GymRoutineBlock.tsx`
 - 2026-07-12 — changed `CLAUDE.md`
 - 2026-07-12 — changed `server/package.json`
 - 2026-07-12 — changed `server/.gitignore`
-- 2026-07-12 — changed `server/prisma/seed.local.ts`
 - 2026-07-12 — changed `server/prisma/seed.ts`
+- 2026-07-10 — changed `server/src/agent/orchestrator.test.ts`
+- 2026-07-10 — changed `server/src/agent/editController.test.ts`
+- 2026-07-10 — changed `server/src/agent/editController.ts`
 - 2026-07-10 — changed `CLAUDE.md`
 - 2026-07-10 — changed `web/src/screens/WidgetsPanel.test.tsx`
 - 2026-07-10 — changed `web/src/screens/WidgetsPanel.tsx`

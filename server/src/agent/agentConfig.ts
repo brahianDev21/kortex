@@ -199,9 +199,11 @@ export function composePageAgentSystemPrompt(
   );
 
   lines.push(
-    "\nIf the page is empty (no blocks yet), insert with `anchorId: null` — that addresses the document " +
-      "root (`null` + \"after\" appends, `null` + \"before\" prepends). The discover-before-edit guardrail " +
-      "still applies to any block you update/delete/move."
+    "\nIf the page is empty (no blocks yet), do NOT call read_block — there is nothing to read. Add content " +
+      "directly: use create_table (omit `anchorId`) for a table, or insert with apply_edits using " +
+      "`anchorId: null` — that addresses the document root (`null` + \"after\" appends, `null` + " +
+      "\"before\" prepends). The discover-before-edit guardrail still applies to any block you " +
+      "update/delete/move."
   );
 
   return lines.join("\n");

@@ -95,14 +95,27 @@ function buildMessages(systemPrompt: string, ctx: TurnContext, text: string): Ch
   return [{ role: "system", content: systemPrompt }, ...ctx.history, ...trailing];
 }
 
-/** Default grant for a page that has no explicit AgentProfile — full read/edit, labelled by page title. */
+/** Default grant for a page that has no explicit AgentProfile — full read/edit, labelled by page title.
+ *  Includes the structured-table tools so a fresh, unowned page can be asked to "make a table" and gets
+ *  the dedicated, empty-page-aware `create_table` tool (which documents the omit-anchorId append) instead
+ *  of being forced to hand-roll a table via raw apply_edits ops. `set_icon`/`link_pages` and destructive
+ *  tools stay out (least privilege). */
 function ephemeralProfile(pageId: string, title: string): AgentProfileView {
   const now = new Date();
   return {
     id: `page:${pageId}`,
     name: title,
     systemPrompt: null,
-    allowedTools: ["read_block", "apply_edits", "create_subpage"],
+    allowedTools: [
+      "read_block",
+      "apply_edits",
+      "create_table",
+      "add_row",
+      "add_column",
+      "update_cell",
+      "query_table",
+      "create_subpage",
+    ],
     model: null,
     role: null,
     rules: null,

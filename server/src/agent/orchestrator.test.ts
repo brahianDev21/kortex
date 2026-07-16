@@ -273,6 +273,43 @@ describe("AgentOrchestrator (master-agent-chat)", () => {
     expect(parentDoc?.at(-1)?.id).toBe(link?.id);
   });
 
+  it("a fresh unowned page can create a table via create_table (empty-page grant)", async () => {
+    // Reproduces the reported bug: a brand-new page (no AgentProfile → ephemeral grant) asked to build a
+    // table. The ephemeral grant must advertise create_table, and create_table with no anchorId must
+    // append into the empty page — no read_block, no "not in allowedTools" rejection.
+    const page = await createPage({ title: "to do", content: [] });
+
+    const provider = new MockProvider({
+      capabilities: FULL,
+      turns: [
+        toolTurn({
+          id: "t1",
+          name: "create_table",
+          arguments: {
+            blockId: "todo_table",
+            position: "after",
+            columns: [
+              { id: "c_day", name: "Día" },
+              { id: "c_task", name: "Tarea" },
+            ],
+            rows: [{ id: "r1", cells: { c_day: "Lunes", c_task: "" } }],
+            summary: "weekly todo table",
+          },
+        }),
+        textTurn("¡Tabla creada!"),
+      ],
+    });
+    const orch = new AgentOrchestrator(gatewayWith(provider));
+
+    const result = await orch.handleUserMessage({ pageId: page.id, text: "créame una tabla de tareas" });
+
+    expect(result.reply).toBe("¡Tabla creada!");
+    const doc = await getPageContent(page.id);
+    const table = doc?.find((b) => b.id === "todo_table");
+    expect(table?.type).toBe("table");
+    expect(await prisma.pageRevision.count({ where: { pageId: page.id } })).toBe(1);
+  });
+
   it("is reactive: with no user message, no model call and no usage happen", async () => {
     const provider = new MockProvider({ capabilities: FULL, turns: [textTurn("should not run")] });
     // eslint-disable-next-line @typescript-eslint/no-unused-vars

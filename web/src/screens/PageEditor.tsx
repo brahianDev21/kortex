@@ -34,6 +34,8 @@ import { Button, Spinner, Tag } from "../ui";
 import { AgentChatPanel } from "./AgentChatPanel";
 import { RevisionHistory } from "./RevisionHistory";
 import { createPageLinkSpec, type NavigateToPage } from "./PageLinkBlock";
+import { createTaskDatabaseSpec, type TaskDbContext } from "./TaskDatabaseBlock";
+import { createGymRoutineSpec } from "./GymRoutineBlock";
 
 // Every colour is a reference to our palette tokens, so switching palette repaints the editor too.
 const EDITOR_THEME = {
@@ -169,6 +171,11 @@ function EditorPane({
   const navRef = useRef<NavigateToPage>(onOpenPage);
   navRef.current = onOpenPage;
 
+  // The `taskDatabase` block needs the current page id (to stamp `sourcePageId` on tasks it creates) but
+  // BlockNote instantiates block components itself — so, like `navRef`, it reaches the block via a ref.
+  const taskCtxRef = useRef<TaskDbContext>({ pageId: page.id });
+  taskCtxRef.current = { pageId: page.id };
+
   const schema = useMemo(
     () =>
       BlockNoteSchema.create({
@@ -176,6 +183,8 @@ function EditorPane({
           ...defaultBlockSpecs,
           // 0.51's `createReactBlockSpec` returns a factory — call it to get the spec.
           pageLink: createPageLinkSpec(navRef)(),
+          taskDatabase: createTaskDatabaseSpec(taskCtxRef)(),
+          gymRoutine: createGymRoutineSpec()(),
         },
       }),
     []
@@ -263,6 +272,32 @@ function EditorPane({
                     aliases: ["subpage", "child", "nested"],
                     group: "Basic blocks",
                     onItemClick: () => void insertSubpage(),
+                  },
+                  {
+                    title: "Task database",
+                    subtext: "A daily/weekly/monthly calendar of to-do tasks",
+                    aliases: ["task", "todo", "to-do", "calendar", "database"],
+                    group: "Basic blocks",
+                    onItemClick: () => {
+                      insertOrUpdateBlockForSlashMenu(editor, {
+                        type: "taskDatabase",
+                        props: { dbType: "general" },
+                      });
+                      scheduleSave();
+                    },
+                  },
+                  {
+                    title: "Gym routine",
+                    subtext: "A filterable table of workout exercises grouped by day",
+                    aliases: ["gym", "workout", "routine", "exercise", "training"],
+                    group: "Basic blocks",
+                    onItemClick: () => {
+                      insertOrUpdateBlockForSlashMenu(editor, {
+                        type: "gymRoutine",
+                        props: { rows: [] },
+                      });
+                      scheduleSave();
+                    },
                   },
                 ],
                 query

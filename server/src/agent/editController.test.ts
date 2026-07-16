@@ -76,6 +76,40 @@ describe("discover-before-edit guardrail (SPEC §7.2)", () => {
   });
 });
 
+describe("read_block miss returns a recovery hint, not a dead end", () => {
+  it("on an empty page, points at anchorId: null / create_table and says no read is needed", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc([]);
+    ctrl.beginTurn();
+    expect(() => ctrl.readBlock("to-do")).toThrow(/not found/);
+    try {
+      ctrl.readBlock("to-do");
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).toContain(`block "to-do" not found`);
+      expect(message).toMatch(/empty/i);
+      expect(message).toContain("anchorId: null");
+      expect(message).toContain("create_table");
+    }
+  });
+
+  it("on a populated page, lists the existing block ids", () => {
+    const ctrl = new EditController();
+    ctrl.loadDoc(fixture());
+    ctrl.beginTurn();
+    try {
+      ctrl.readBlock("nope");
+      throw new Error("expected readBlock to throw");
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).toContain(`block "nope" not found`);
+      // Names the real ids so the model can pick a valid anchor instead of guessing again.
+      expect(message).toContain("b_01");
+      expect(message).toContain("b_06");
+    }
+  });
+});
+
 describe("transactional apply + PageRevision (SPEC §7.2)", () => {
   it("applies a read+edit and records a PageRevision authored by the agent", async () => {
     const page = await createPage({ title: "Expenses", content: fixture() });

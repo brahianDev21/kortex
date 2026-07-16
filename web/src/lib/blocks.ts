@@ -45,6 +45,50 @@ interface DocTableProps {
   rows: { id: string; cells: Record<string, string> }[];
 }
 
+/** A row of the `gymRoutine` block. Mirrors `web/src/screens/GymRoutineBlock.tsx#GymRow`
+ *  but kept local here so the lib adapter has no upward dependency on `screens/`. */
+interface GymRow {
+  id: string;
+  name: string;
+  sets: string;
+  reps: string;
+  rest: string;
+  notes: string;
+  day: string;
+}
+
+/** Defensive read of a `gymRoutine` block's rows. Drops anything that isn't shaped right. */
+function readGymRows(props: Record<string, unknown> | undefined): GymRow[] {
+  const r = props?.rows;
+  if (!Array.isArray(r)) return [];
+  const out: GymRow[] = [];
+  for (const row of r) {
+    if (!row || typeof row !== "object") continue;
+    const o = row as Partial<GymRow>;
+    if (typeof o.id !== "string" || typeof o.name !== "string") continue;
+    out.push({
+      id: o.id,
+      name: o.name,
+      sets: typeof o.sets === "string" ? o.sets : "",
+      reps: typeof o.reps === "string" ? o.reps : "",
+      rest: typeof o.rest === "string" ? o.rest : "",
+      notes: typeof o.notes === "string" ? o.notes : "",
+      day: typeof o.day === "string" ? o.day : "",
+    });
+  }
+  return out;
+}
+
+/** Plaintext summary that the agent's outline sees — kept in lockstep with the same helper in
+ *  `web/src/screens/GymRoutineBlock.tsx#gymSummary`. `blocks.test.ts` pins the format. */
+function gymSummary(rows: GymRow[]): string {
+  if (rows.length === 0) return "Gym routine · empty";
+  const dayCounts = new Map<string, number>();
+  for (const r of rows) dayCounts.set(r.day, (dayCounts.get(r.day) ?? 0) + 1);
+  const days = [...dayCounts.entries()].map(([d, n]) => `${d} (${n})`).join(", ");
+  return `Gym routine · ${rows.length} exercise${rows.length === 1 ? "" : "s"} · ${days}`;
+}
+
 // Coarse type labels the agent/outline uses ↔ BlockNote block types.
 const BN_TO_DOC: Record<string, string> = {
   paragraph: "paragraph",
@@ -112,6 +156,22 @@ export function blockNoteToDoc(blocks: readonly BNBlock[]): Doc {
       return { id: bn.id, type: "pageLink", text: title, props: { pageId, title } };
     }
 
+    // `taskDatabase` also round-trips flat: its only state is `dbType` (the tasks themselves live in the
+    // global /tasks store, not in the page content). `text` mirrors the type so the agent's outline shows
+    // the block as "Task database (general)" rather than an empty row.
+    if (bn.type === "taskDatabase") {
+      const dbType = typeof bn.props?.dbType === "string" && bn.props.dbType ? bn.props.dbType : "general";
+      return { id: bn.id, type: "taskDatabase", text: `Task database (${dbType})`, props: { dbType } };
+    }
+
+    // `gymRoutine` round-trips flat too: rows live inside the block (no separate Prisma table for this
+    // personal-config block). `text` mirrors the row count + per-day breakdown so the agent's outline
+    // shows what the block contains even though it can't read `props.rows` natively.
+    if (bn.type === "gymRoutine") {
+      const rows = readGymRows(bn.props);
+      return { id: bn.id, type: "gymRoutine", text: gymSummary(rows), props: { rows } };
+    }
+
     const text = inlineToPlain(bn.content);
     const props: Record<string, unknown> = {
       bnType: bn.type,
@@ -142,6 +202,17 @@ export function docToBlockNote(doc: Doc): BNBlock[] {
     if (block.type === "pageLink") {
       const { pageId, title } = readPageLink(stash, block.text);
       return { id: block.id, type: "pageLink", props: { pageId, title } };
+    }
+
+    // Mirror of the save path: rebuild the task database from its flat `dbType` prop.
+    if (block.type === "taskDatabase") {
+      const dbType = typeof stash.dbType === "string" && stash.dbType ? stash.dbType : "general";
+      return { id: block.id, type: "taskDatabase", props: { dbType } };
+    }
+
+    // Mirror of the save path: rebuild the gym routine from its flat `rows` prop.
+    if (block.type === "gymRoutine") {
+      return { id: block.id, type: "gymRoutine", props: { rows: readGymRows(stash) } };
     }
 
     const inline = stash.inline as BNInline[] | null | undefined;

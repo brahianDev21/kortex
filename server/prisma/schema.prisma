@@ -158,3 +158,25 @@ model PendingAction {
   createdAt  DateTime  @default(now())
   resolvedAt DateTime?
 }
+
+/// A to-do task in the global task store. Tasks are a first-class, cross-page resource (not content
+/// trapped in one Page.content blob) so they can be queried by due-date range (the daily/weekly/monthly
+/// calendar views) and filtered by `type` across pages. `type` encodes provenance — the id of the task
+/// database a task was created from (defaults to "general") — so a future project page's task database
+/// with its own type stays independently filterable. `sourcePageId` is a soft reference (no FK), matching
+/// the `agentProfileId`/`ChatSession.pageId` convention.
+model Task {
+  id           String    @id @default(cuid())
+  title        String
+  description  String?
+  dueDate      DateTime?
+  type         String    @default("general")
+  completed    Boolean   @default(false)
+  sourcePageId String?
+  order        Int       @default(0)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([type])
+  @@index([dueDate])
+}

@@ -72,9 +72,33 @@ export class EditController {
   /** The "zoom in": reveal a block's full content and mark it readable for edits this turn. */
   readBlock(id: string): Block {
     const block = readBlock(this.doc, id);
-    if (!block) throw new Error(`read_block: block "${id}" not found`);
+    // A miss is almost always the model reaching for a block that doesn't exist yet (e.g. it guessed an
+    // id on an empty page). Instead of a dead-end "not found", return a message that points at the right
+    // move: `read_block` is only for editing EXISTING blocks — new content needs no prior read. This
+    // string is surfaced to the model (toolRunner wraps it as `Error: …`) so it can self-correct in-turn.
+    if (!block) throw new Error(this.notFoundHint(id));
     this.readThisTurn.add(id);
     return structuredClone(block);
+  }
+
+  /** Recovery hint for a `read_block` miss — lists the real ids (or says the page is empty) and reminds
+   *  the model that adding NEW content needs no read. */
+  private notFoundHint(id: string): string {
+    const outline = buildOutline(this.doc);
+    const base = `read_block: block "${id}" not found`;
+    if (outline.length === 0) {
+      return (
+        `${base} — this page is empty (no blocks yet). You don't need to read anything to add content: ` +
+        `create a table with create_table (omit anchorId), or insert with apply_edits using ` +
+        `anchorId: null. read_block is only for editing blocks that already exist.`
+      );
+    }
+    const ids = outline.map((e) => e.id).join(", ");
+    return (
+      `${base}. Existing block ids: ${ids}. To add NEW content you don't need read_block — insert with ` +
+      `apply_edits (anchorId: an existing id, or null for the page root). read_block is required only ` +
+      `before you update, delete, or move an existing block.`
+    );
   }
 
   /** Returns an error string if the op is invalid (missing target/anchor or unread edit), else null. */

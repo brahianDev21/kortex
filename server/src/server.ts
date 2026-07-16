@@ -26,6 +26,14 @@ import {
   restorePage,
 } from "./pageRepo.js";
 import { createSubpage, resolveOwnership, type OwnershipChoice } from "./pageOwnership.js";
+import {
+  createTask,
+  listTasks,
+  updateTask,
+  deleteTask,
+  type TaskListFilter,
+  type TaskPatch,
+} from "./taskRepo.js";
 import { commitEdit, listRevisions, reconstructVersion, undo } from "./revisionRepo.js";
 import type { Doc } from "./doc/types.js";
 import { buildGateway, OPENROUTER_SECRET } from "./gateway/factory.js";
@@ -234,6 +242,150 @@ export async function buildServer(opts: BuildOptions): Promise<FastifyInstance> 
     } catch (err) {
       return reply.code(400).send({ error: (err as Error).message });
     }
+  });
+
+  // --- To-do tasks (global task store) ---
+  // Tasks are a cross-page resource so the calendar views can query by due-date range and `type` filters
+  // work across pages. Auth is automatic via the global onRequest guard.
+
+  // Parse an ISO date from a query/body value; returns undefined for absent, or null for an explicit null
+  // (so PATCH can clear a due date). Throws on a malformed non-empty string.
+  const parseDate = (v: unknown): Date | null | undefined => {
+    if (v === undefined) return undefined;
+    if (v === null || v === "") return null;
+    if (typeof v !== "string") throw new Error("date must be an ISO string");
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) throw new Error(`invalid date "${v}"`);
+    return d;
+  };
+
+  app.get("/tasks", async (req, reply) => {
+    const { type, from, to, includeUndated } = (req.query ?? {}) as {
+      type?: unknown;
+      from?: unknown;
+      to?: unknown;
+      includeUndated?: unknown;
+    };
+    const filter: TaskListFilter = {};
+    if (type !== undefined) {
+      if (typeof type !== "string") return reply.code(400).send({ error: "type must be a string" });
+      filter.type = type;
+    }
+    try {
+      const parsedFrom = parseDate(from);
+      const parsedTo = parseDate(to);
+      if (parsedFrom) filter.from = parsedFrom;
+      if (parsedTo) filter.to = parsedTo;
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+    if (includeUndated === "true" || includeUndated === true) filter.includeUndated = true;
+    return { tasks: await listTasks(filter) };
+  });
+
+  app.post("/tasks", async (req, reply) => {
+    const { title, description, dueDate, type, sourcePageId, order } = (req.body ?? {}) as {
+      title?: unknown;
+      description?: unknown;
+      dueDate?: unknown;
+      type?: unknown;
+      sourcePageId?: unknown;
+      order?: unknown;
+    };
+    if (typeof title !== "string" || !title.trim()) {
+      return reply.code(400).send({ error: "title is required" });
+    }
+    if (description !== undefined && description !== null && typeof description !== "string") {
+      return reply.code(400).send({ error: "description must be a string or null" });
+    }
+    if (type !== undefined && typeof type !== "string") {
+      return reply.code(400).send({ error: "type must be a string" });
+    }
+    if (sourcePageId !== undefined && sourcePageId !== null && typeof sourcePageId !== "string") {
+      return reply.code(400).send({ error: "sourcePageId must be a string or null" });
+    }
+    if (order !== undefined && typeof order !== "number") {
+      return reply.code(400).send({ error: "order must be a number" });
+    }
+    let due: Date | null | undefined;
+    try {
+      due = parseDate(dueDate);
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+    const task = await createTask({
+      title,
+      description: description as string | null | undefined,
+      dueDate: due,
+      type: type as string | undefined,
+      sourcePageId: sourcePageId as string | null | undefined,
+      order: order as number | undefined,
+    });
+    return reply.code(201).send({ task });
+  });
+
+  app.patch("/tasks/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const { title, description, dueDate, type, completed, sourcePageId, order } = (req.body ??
+      {}) as {
+      title?: unknown;
+      description?: unknown;
+      dueDate?: unknown;
+      type?: unknown;
+      completed?: unknown;
+      sourcePageId?: unknown;
+      order?: unknown;
+    };
+    const patch: TaskPatch = {};
+    if (title !== undefined) {
+      if (typeof title !== "string" || !title.trim()) {
+        return reply.code(400).send({ error: "title must be a non-empty string" });
+      }
+      patch.title = title;
+    }
+    if (description !== undefined) {
+      if (description !== null && typeof description !== "string") {
+        return reply.code(400).send({ error: "description must be a string or null" });
+      }
+      patch.description = description as string | null;
+    }
+    if (type !== undefined) {
+      if (typeof type !== "string") return reply.code(400).send({ error: "type must be a string" });
+      patch.type = type;
+    }
+    if (completed !== undefined) {
+      if (typeof completed !== "boolean") {
+        return reply.code(400).send({ error: "completed must be a boolean" });
+      }
+      patch.completed = completed;
+    }
+    if (sourcePageId !== undefined) {
+      if (sourcePageId !== null && typeof sourcePageId !== "string") {
+        return reply.code(400).send({ error: "sourcePageId must be a string or null" });
+      }
+      patch.sourcePageId = sourcePageId as string | null;
+    }
+    if (order !== undefined) {
+      if (typeof order !== "number") return reply.code(400).send({ error: "order must be a number" });
+      patch.order = order;
+    }
+    if (dueDate !== undefined) {
+      try {
+        patch.dueDate = parseDate(dueDate);
+      } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message });
+      }
+    }
+    const task = await updateTask(id, patch);
+    if (!task) return reply.code(404).send({ error: "task not found" });
+    return { task };
+  });
+
+  app.delete("/tasks/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const count = await deleteTask(id);
+    if (count === 0) return reply.code(404).send({ error: "task not found" });
+    return reply.code(204).send();
   });
 
   // --- Master-agent chat (SPEC §7, §8.2) ---

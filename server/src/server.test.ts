@@ -44,6 +44,8 @@ describe("REST auth (SPEC §11.3)", () => {
     { method: "GET", url: "/pages", headers: auth("kxt_invalid") }, // invalid token
     { method: "POST", url: "/chat" }, // no token
     { method: "GET", url: "/secrets" }, // no token
+    { method: "GET", url: "/tasks" }, // no token
+    { method: "POST", url: "/tasks" }, // no token
   ];
   it.each(table)("rejects %s %s without a valid token", async ({ method, url, headers }) => {
     const res = await app.inject({ method, url, headers });
@@ -56,6 +58,117 @@ describe("REST auth (SPEC §11.3)", () => {
     const res = await app.inject({ method: "GET", url: "/secrets", headers: auth(VALID) });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toHaveProperty("secrets");
+  });
+});
+
+describe("Task routes (global to-do store)", () => {
+  beforeEach(async () => {
+    await prisma.task.deleteMany();
+  });
+
+  it("creates a task with defaults and lists it", async () => {
+    const created = await app.inject({
+      method: "POST",
+      url: "/tasks",
+      headers: auth(VALID),
+      payload: { title: "Buy milk" },
+    });
+    expect(created.statusCode).toBe(201);
+    const task = created.json().task;
+    expect(task).toMatchObject({ title: "Buy milk", type: "general", completed: false });
+
+    const list = await app.inject({ method: "GET", url: "/tasks", headers: auth(VALID) });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().tasks).toHaveLength(1);
+  });
+
+  it("rejects a task with no title", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/tasks",
+      headers: auth(VALID),
+      payload: { description: "no title" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("filters by type and by due-date range", async () => {
+    await app.inject({
+      method: "POST",
+      url: "/tasks",
+      headers: auth(VALID),
+      payload: { title: "general due", type: "general", dueDate: "2026-07-11T09:00:00.000Z" },
+    });
+    await app.inject({
+      method: "POST",
+      url: "/tasks",
+      headers: auth(VALID),
+      payload: { title: "project X", type: "projectX", dueDate: "2026-07-11T09:00:00.000Z" },
+    });
+
+    const byType = await app.inject({
+      method: "GET",
+      url: "/tasks?type=general",
+      headers: auth(VALID),
+    });
+    expect(byType.json().tasks.map((t: { title: string }) => t.title)).toEqual(["general due"]);
+
+    const byRange = await app.inject({
+      method: "GET",
+      url: "/tasks?type=general&from=2026-07-06T00:00:00.000Z&to=2026-07-12T23:59:59.999Z",
+      headers: auth(VALID),
+    });
+    expect(byRange.json().tasks).toHaveLength(1);
+
+    const emptyRange = await app.inject({
+      method: "GET",
+      url: "/tasks?type=general&from=2026-08-01T00:00:00.000Z&to=2026-08-31T23:59:59.999Z",
+      headers: auth(VALID),
+    });
+    expect(emptyRange.json().tasks).toHaveLength(0);
+  });
+
+  it("patches a task (toggle completed) and 404s on a missing id", async () => {
+    const created = await app.inject({
+      method: "POST",
+      url: "/tasks",
+      headers: auth(VALID),
+      payload: { title: "todo" },
+    });
+    const id = created.json().task.id;
+
+    const patched = await app.inject({
+      method: "PATCH",
+      url: `/tasks/${id}`,
+      headers: auth(VALID),
+      payload: { completed: true },
+    });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.json().task.completed).toBe(true);
+
+    const missing = await app.inject({
+      method: "PATCH",
+      url: "/tasks/nope",
+      headers: auth(VALID),
+      payload: { completed: true },
+    });
+    expect(missing.statusCode).toBe(404);
+  });
+
+  it("deletes a task (204) and 404s on a missing id", async () => {
+    const created = await app.inject({
+      method: "POST",
+      url: "/tasks",
+      headers: auth(VALID),
+      payload: { title: "temp" },
+    });
+    const id = created.json().task.id;
+
+    const del = await app.inject({ method: "DELETE", url: `/tasks/${id}`, headers: auth(VALID) });
+    expect(del.statusCode).toBe(204);
+
+    const again = await app.inject({ method: "DELETE", url: `/tasks/${id}`, headers: auth(VALID) });
+    expect(again.statusCode).toBe(404);
   });
 });
 

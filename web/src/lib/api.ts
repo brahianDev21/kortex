@@ -231,6 +231,40 @@ export interface ImportZipRequest {
 }
 export type ImportRequest = ImportMarkdownRequest | ImportZipRequest;
 
+// --- Tasks (global to-do store) ---
+export interface Task {
+  id: string;
+  title: string;
+  description: string | null;
+  /** ISO string or null. */
+  dueDate: string | null;
+  type: string;
+  completed: boolean;
+  sourcePageId: string | null;
+  order: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskListParams {
+  type?: string;
+  /** ISO date strings bounding the due-date range (the calendar views). */
+  from?: string;
+  to?: string;
+  includeUndated?: boolean;
+}
+
+/** Fields writable on create/update; `dueDate: null` clears the date. */
+export interface TaskInput {
+  title?: string;
+  description?: string | null;
+  dueDate?: string | null;
+  type?: string;
+  completed?: boolean;
+  sourcePageId?: string | null;
+  order?: number;
+}
+
 export const api = {
   status: () => request<OnboardingStatus>("/onboarding/status"),
   palettes: () => request<{ palettes: Palette[] }>("/onboarding/palettes").then((r) => r.palettes),
@@ -349,6 +383,28 @@ export const api = {
     }).then((r) => r.agent),
   deleteAgent: (id: string) =>
     request<{ removed: number }>(`/agents/${id}`, { method: "DELETE" }).then((r) => r.removed),
+
+  // --- Tasks (global to-do store) ---
+  listTasks: (params: TaskListParams = {}) => {
+    const q = new URLSearchParams();
+    if (params.type !== undefined) q.set("type", params.type);
+    if (params.from !== undefined) q.set("from", params.from);
+    if (params.to !== undefined) q.set("to", params.to);
+    if (params.includeUndated) q.set("includeUndated", "true");
+    const qs = q.toString();
+    return request<{ tasks: Task[] }>(`/tasks${qs ? `?${qs}` : ""}`).then((r) => r.tasks);
+  },
+  createTask: (input: TaskInput) =>
+    request<{ task: Task }>("/tasks", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }).then((r) => r.task),
+  updateTask: (id: string, patch: TaskInput) =>
+    request<{ task: Task }>(`/tasks/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }).then((r) => r.task),
+  deleteTask: (id: string) => request<void>(`/tasks/${id}`, { method: "DELETE" }),
 
   // --- Notion import (SPEC §8.5) ---
   // The preview endpoint parses the upload and returns a tree + outlines; it never persists. The
